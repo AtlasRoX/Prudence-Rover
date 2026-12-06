@@ -7,6 +7,8 @@
 #   --screenshot=path.png --shot-after=6   save one frame, for docs and CI
 #   --quit-after=10                         exit after N seconds
 #   --top-view=1                            start in the top-down camera
+#   --freeze-at=12 --freeze-for=3           freeze the depth sensor (fault test)
+#   --log=1                                 print a 1 s status line and every event
 extends Node3D
 
 const Proto = preload("res://scripts/protocol.gd")
@@ -31,6 +33,9 @@ var screenshot := ""
 var shot_after := 6.0
 var quit_after := 0.0
 var top_view := false
+var freeze_at := 0.0
+var freeze_for := 3.0
+var log_stdout := false
 
 var terrain
 var rocks
@@ -61,6 +66,10 @@ var _status := {}
 var _scan_count := 0
 var _start_ms := 0
 var _hud_t := 0.0
+var _freeze_ms := -1          # when the sensor froze, for the e-stop latency
+var _estop_seen := false
+var _log_t := 0.0
+var _unfreeze_at_ms := 0
 
 
 func _ready() -> void:
@@ -113,6 +122,9 @@ func _parse_args() -> void:
             "shot-after": shot_after = float(kv[1])
             "quit-after": quit_after = float(kv[1])
             "top-view": top_view = kv[1] != "0"
+            "freeze-at": freeze_at = float(kv[1])
+            "freeze-for": freeze_for = float(kv[1])
+            "log": log_stdout = kv[1] != "0"
 
 
 func _build_environment() -> void:
@@ -214,6 +226,14 @@ func _on_message(type: int, payload: PackedByteArray) -> void:
             _cmd_v = c["v"]
             _cmd_w = c["omega"]
             _cmd_estop = c["estop"]
+            if _cmd_estop and not _estop_seen:
+                _estop_seen = true
+                if _freeze_ms >= 0:
+                    var ms := Time.get_ticks_msec() - _freeze_ms
+                    hud.log_event(2, "E-STOP %d ms after sensor freeze" % ms)
+                    print("E-STOP %d ms after sensor freeze" % ms)
+            elif not _cmd_estop:
+                _estop_seen = false
             _last_cmd_ms = Time.get_ticks_msec()
         Proto.PATH:
             var p := Proto.parse_path(payload)
@@ -232,6 +252,8 @@ func _on_message(type: int, payload: PackedByteArray) -> void:
             var e := Proto.parse_event(payload)
             if not e.is_empty():
                 hud.log_event(e["level"], e["text"])
+                if log_stdout:
+                    print("[%.1f] QNX: %s" % [_elapsed(), e["text"]])
         _:
             hud.log_event(1, "unknown message type %d" % type)
 
@@ -260,9 +282,7 @@ func _unhandled_input(event: InputEvent) -> void:
                 manual = not manual
                 hud.log_event(1, "manual drive %s" % ("ON (bypasses QNX)" if manual else "OFF"))
             KEY_F:
-                sensor_frozen = not sensor_frozen
-                hud.log_event(2 if sensor_frozen else 0,
-                    "FAULT: sensor frozen" if sensor_frozen else "sensor restored")
+                _set_frozen(not sensor_frozen)
             KEY_L:
                 link.drop_for(3.0)
                 hud.log_event(2, "FAULT: link dropped for 3 s")
@@ -327,7 +347,24 @@ func _process(delta: float) -> void:
         _hud_t = 0.0
         _update_hud()
 
-    var elapsed := (Time.get_ticks_msec() - _start_ms) / 1000.0
+    var elapsed := _elapsed()
+    if freeze_at > 0.0 and elapsed >= freeze_at and not sensor_frozen:
+        freeze_at = 0.0
+        _set_frozen(true)
+        _unfreeze_at_ms = Time.get_ticks_msec() + int(freeze_for * 1000.0)
+    if _unfreeze_at_ms > 0 and Time.get_ticks_msec() >= _unfreeze_at_ms:
+        _unfreeze_at_ms = 0
+        if sensor_frozen:
+            _set_frozen(false)
+    if log_stdout:
+        _log_t += delta
+        if _log_t >= 1.0:
+            _log_t = 0.0
+            print("[%.1f] pose=(%.2f, %.2f) v=%.2f %s nav=%s src=%s supervisor=%s motor=%s collisions=%d" % [
+                elapsed, rover.x, rover.y, rover.v,
+                "WATCHDOG" if _watchdog else ("ESTOP" if _cmd_estop else "run"),
+                _status.get("nav", "-"), _status.get("source", "-"),
+                _status.get("supervisor", "-"), _status.get("motor", "-"), _collisions])
     if screenshot != "" and elapsed >= shot_after:
         var path := screenshot
         screenshot = ""
@@ -339,6 +376,21 @@ func _process(delta: float) -> void:
             link.connected, link.rx_msgs, link.tx_msgs, _scan_count, _collisions,
             rover.x, rover.y, goal.x, goal.y])
         get_tree().quit()
+
+
+func _elapsed() -> float:
+    return (Time.get_ticks_msec() - _start_ms) / 1000.0
+
+
+# Sensor-freeze fault: scans stop, state keeps flowing. QNX must notice.
+func _set_frozen(on: bool) -> void:
+    sensor_frozen = on
+    _freeze_ms = Time.get_ticks_msec() if on else -1
+    _estop_seen = _cmd_estop
+    var text := "FAULT: sensor frozen" if on else "sensor restored"
+    hud.log_event(2 if on else 0, text)
+    if log_stdout:
+        print("[%.1f] %s" % [_elapsed(), text])
 
 
 func _handle_click(pos: Vector2) -> void:

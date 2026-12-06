@@ -36,6 +36,7 @@
 static const sensor_shm_t *g_sens;
 static map_shm_t *g_map;
 static int g_rio_coid = -1;
+static int g_sup_coid = -1;
 
 /* Private copy of the newest scan. */
 static sim_scan_hdr_t g_scan;
@@ -236,6 +237,7 @@ int main(int argc, char **argv)
                 break;
             case PULSE_TIMER:
                 send_overlay();
+                heartbeat(&g_sup_coid, PROC_PERCEPTION);
                 break;
             case _PULSE_CODE_DISCONNECT:
                 ConnectDetach(msg.pulse.scoid);

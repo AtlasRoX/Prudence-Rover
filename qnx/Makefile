@@ -10,8 +10,8 @@ OUT     = out/x86_64
 HOSTOUT = out/host
 HDRS    = common/*.h lib/*.h
 
-PROCS = rover_io perception motor_rm verifier mapdump
-TESTS = test_elevmap test_nav
+PROCS = rover_io perception motor_rm verifier supervisor ai_planner mapdump
+TESTS = test_elevmap test_nav test_verify
 
 all: $(addprefix $(OUT)/,$(PROCS))
 
@@ -24,8 +24,14 @@ $(OUT)/perception: src/perception/perception.c lib/elevmap.c $(HDRS) | $(OUT)
 $(OUT)/motor_rm: src/motor_rm/motor_rm.c $(HDRS) | $(OUT)
 	$(QCC) $(CFLAGS) -o $@ $< -lm
 
-$(OUT)/verifier: src/verifier/verifier.c lib/elevmap.c lib/astar.c lib/pursuit.c $(HDRS) | $(OUT)
-	$(QCC) $(CFLAGS) -o $@ $< lib/elevmap.c lib/astar.c lib/pursuit.c -lm
+$(OUT)/verifier: src/verifier/verifier.c lib/elevmap.c lib/astar.c lib/pursuit.c lib/verify.c $(HDRS) | $(OUT)
+	$(QCC) $(CFLAGS) -o $@ $< lib/elevmap.c lib/astar.c lib/pursuit.c lib/verify.c -lm
+
+$(OUT)/supervisor: src/supervisor/supervisor.c $(HDRS) | $(OUT)
+	$(QCC) $(CFLAGS) -o $@ $<
+
+$(OUT)/ai_planner: src/ai_planner/ai_planner.c $(HDRS) | $(OUT)
+	$(QCC) $(CFLAGS) -o $@ $< -lm
 
 $(OUT)/mapdump: src/tools/mapdump.c $(HDRS) | $(OUT)
 	$(QCC) $(CFLAGS) -o $@ $<
@@ -38,6 +44,9 @@ $(HOSTOUT)/test_elevmap: tests/test_elevmap.c lib/elevmap.c $(HDRS) | $(HOSTOUT)
 
 $(HOSTOUT)/test_nav: tests/test_nav.c lib/astar.c lib/pursuit.c $(HDRS) | $(HOSTOUT)
 	$(HOSTCC) $(CFLAGS) -fsanitize=address,undefined -o $@ $< lib/astar.c lib/pursuit.c -lm
+
+$(HOSTOUT)/test_verify: tests/test_verify.c lib/verify.c lib/elevmap.c $(HDRS) | $(HOSTOUT)
+	$(HOSTCC) $(CFLAGS) -fsanitize=address,undefined -o $@ $< lib/verify.c lib/elevmap.c -lm
 
 $(OUT) $(HOSTOUT):
 	mkdir -p $@

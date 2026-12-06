@@ -10,6 +10,8 @@
  *   Z6  dead-man: if no valid command arrives for MOTOR_DEADMAN_MS, the
  *       wheels get an e-stop until commands resume. Closing the device (or
  *       the client dying, which closes it) has the same effect at once.
+ *       The supervisor can also latch an e-stop with devctl(DCMD_MOTOR_ESTOP);
+ *       while latched, valid writes are accepted but the wheels stay stopped.
  *
  * Commands go to the sim as SIM_CMD through rover_io.
  *
@@ -48,6 +50,9 @@ static int s_deadman = 1;          /* stopped until the first valid command */
 static uint32_t s_cmds, s_rejected, s_denied, s_deadman_trips;
 static uint64_t s_tick;
 static int s_rio_coid = -1;
+static int s_sup_coid = -1;
+static int s_latched;
+static uint32_t s_latches;
 
 static uint64_t now_ns(void)
 {
@@ -179,10 +184,40 @@ static int motor_write(resmgr_context_t *ctp, io_write_t *msg, RESMGR_OCB_T *ocb
         s_deadman = 0;
         event(SIM_EVENT_INFO, "motor commands flowing, dead-man armed");
     }
-    send_cmd(c.v, c.omega, 0);
+    if (s_latched)
+        send_cmd(0.0f, 0.0f, 1);
+    else
+        send_cmd(c.v, c.omega, 0);
 
     _IO_SET_WRITE_NBYTES(ctp, nbytes);
     return EOK;
+}
+
+static int motor_devctl(resmgr_context_t *ctp, io_devctl_t *msg, RESMGR_OCB_T *ocb)
+{
+    int status = iofunc_devctl_default(ctp, msg, ocb);
+    if (status != _RESMGR_DEFAULT)
+        return status;
+    if (msg->i.dcmd != DCMD_MOTOR_ESTOP)
+        return ENOSYS;
+    if (msg->i.nbytes < sizeof(uint32_t))
+        return EINVAL;
+    struct _client_info info;
+    if (ConnectClientInfo(ctp->info.scoid, &info, 0) == -1 || info.cred.euid != 0)
+        return EPERM;
+
+    uint32_t on = *(uint32_t *)_DEVCTL_DATA(msg->i);
+    if (on && !s_latched) {
+        s_latched = 1;
+        s_latches++;
+        event(SIM_EVENT_ALARM, "E-STOP latched by supervisor");
+        send_cmd(0.0f, 0.0f, 1);
+    } else if (!on && s_latched) {
+        s_latched = 0;
+        event(SIM_EVENT_INFO, "e-stop released by supervisor");
+    }
+    memset(&msg->o, 0, sizeof msg->o);
+    return _RESMGR_PTR(ctp, &msg->o, sizeof msg->o);
 }
 
 /* 10 ms tick: the dead-man check, and a status line now and then. */
@@ -195,14 +230,17 @@ static int tick(message_context_t *ctp, int code, unsigned flags, void *handle)
         char why[64];
         snprintf(why, sizeof why, "no command for %llu ms", (unsigned long long)age_ms);
         trip_deadman(why);
-    } else if (s_deadman && s_tick % ESTOP_EVERY == 0) {
+    } else if ((s_deadman || s_latched) && s_tick % ESTOP_EVERY == 0) {
         send_cmd(0.0f, 0.0f, 1);
     }
+    if (s_tick % 10 == 0)
+        heartbeat(&s_sup_coid, PROC_MOTOR_RM);
     if (s_tick % STATUS_EVERY == 0) {
         char st[200];
         int n = snprintf(st, sizeof st,
-            "motor=%s;motor_cmds=%u;motor_rejected=%u;motor_denied=%u;deadman_trips=%u",
-            s_deadman ? "E-STOP" : "OK", s_cmds, s_rejected, s_denied, s_deadman_trips);
+            "motor=%s;motor_cmds=%u;motor_rejected=%u;motor_denied=%u;deadman_trips=%u;estop_latches=%u",
+            s_latched ? "E-STOP (latched)" : s_deadman ? "E-STOP (dead-man)" : "OK",
+            s_cmds, s_rejected, s_denied, s_deadman_trips, s_latches);
         to_sim(SIM_STATUS, st, (uint32_t)n);
     }
     return 0;
@@ -230,6 +268,7 @@ int main(int argc, char **argv)
     s_cfuncs.open = motor_open;
     s_iofuncs.write = motor_write;
     s_iofuncs.close_ocb = motor_close;
+    s_iofuncs.devctl = motor_devctl;
     /* Owner root, write-only for root: the file mode agrees with the uid check. */
     iofunc_attr_init(&s_attr, S_IFCHR | 0200, NULL, NULL);
 

@@ -292,6 +292,18 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    /* 100 ms heartbeat timer on our own channel. */
+    int self = ConnectAttach(0, 0, att->chid, _NTO_SIDE_CHANNEL, 0);
+    struct sigevent hev;
+    SIGEV_PULSE_INIT(&hev, self, prio, PULSE_TIMER, 0);
+    timer_t htid;
+    struct itimerspec hits = { { 0, 100000000L }, { 0, 100000000L } };
+    if (timer_create(CLOCK_MONOTONIC, &hev, &htid) == -1 || timer_settime(htid, 0, &hits, NULL) == -1) {
+        perror("rover_io: timer");
+        return 1;
+    }
+    int sup_coid = -1;
+
     pthread_t tid;
     if (pthread_create(&tid, NULL, rx_thread, NULL) != 0) {
         perror("rover_io: pthread_create");
@@ -315,7 +327,9 @@ int main(int argc, char **argv)
             continue;
         }
         if (rcvid == 0) {
-            if (msg.pulse.code == _PULSE_CODE_DISCONNECT)
+            if (msg.pulse.code == PULSE_TIMER)
+                heartbeat(&sup_coid, PROC_ROVER_IO);
+            else if (msg.pulse.code == _PULSE_CODE_DISCONNECT)
                 ConnectDetach(msg.pulse.scoid);
             continue;
         }
