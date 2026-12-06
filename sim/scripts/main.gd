@@ -6,6 +6,7 @@
 #   --host=127.0.0.1 --port=5555 --seed=42
 #   --screenshot=path.png --shot-after=6   save one frame, for docs and CI
 #   --quit-after=10                         exit after N seconds
+#   --top-view=1                            start in the top-down camera
 extends Node3D
 
 const Proto = preload("res://scripts/protocol.gd")
@@ -29,6 +30,7 @@ var world_seed := 42
 var screenshot := ""
 var shot_after := 6.0
 var quit_after := 0.0
+var top_view := false
 
 var terrain
 var rocks
@@ -43,6 +45,7 @@ var goal := Vector2.ZERO
 var manual := false
 var sensor_frozen := false
 var points_visible := true
+var map_visible := true
 
 var _cmd_v := 0.0
 var _cmd_w := 0.0
@@ -91,6 +94,7 @@ func _ready() -> void:
     cam.far = 400.0
     add_child(cam)
     cam.make_current()
+    cam.top_down = top_view
 
     _new_world(world_seed)
     hud.log_event(0, "PRUDENCE sim ready, connecting to %s:%d" % [host, port])
@@ -108,6 +112,7 @@ func _parse_args() -> void:
             "screenshot": screenshot = kv[1]
             "shot-after": shot_after = float(kv[1])
             "quit-after": quit_after = float(kv[1])
+            "top-view": top_view = kv[1] != "0"
 
 
 func _build_environment() -> void:
@@ -148,7 +153,8 @@ func _new_world(s: int) -> void:
     overlay.clear_all()
     _restart_run()
     _pick_goal(s)
-    hud.log_event(0, "world seed %d" % s)
+    hud.log_event(0, "world seed %d: %s" % [s, rocks.summary()])
+    print("world seed %d: %s" % [s, rocks.summary()])
     if link.connected:
         link.send(Proto.RESET, Proto.reset(s))
         _send_hello()
@@ -214,7 +220,14 @@ func _on_message(type: int, payload: PackedByteArray) -> void:
             if not p.is_empty():
                 overlay.set_path(p["kind"], p["verdict"], p["points"])
         Proto.STATUS:
-            _status = Proto.parse_status(payload)
+            # Several QNX processes report; each owns its own keys.
+            _status.merge(Proto.parse_status(payload), true)
+        Proto.MAP:
+            var t := Proto.parse_map(payload)
+            if t.is_empty():
+                hud.log_event(1, "malformed MAP dropped")
+            else:
+                overlay.set_map_tile(t)
         Proto.EVENT:
             var e := Proto.parse_event(payload)
             if not e.is_empty():
@@ -238,6 +251,9 @@ func _unhandled_input(event: InputEvent) -> void:
             KEY_P:
                 points_visible = not points_visible
                 overlay.set_points_visible(points_visible)
+            KEY_G:
+                map_visible = not map_visible
+                overlay.set_map_visible(map_visible)
             KEY_H:
                 hud.toggle_help()
             KEY_M:
@@ -278,7 +294,11 @@ func _physics_process(dt: float) -> void:
     if (rover.collided or rover.tipped) and not _contact_reported:
         _contact_reported = true
         _collisions += 1
-        hud.log_event(2, "COLLISION" if rover.collided else "TIPPED OVER")
+        var what: String = "COLLISION: " + rocks.describe_nearest(rover.x, -rover.y, RoverScript.BODY_R)
+        if rover.tipped:
+            what = "TIPPED OVER"
+        hud.log_event(2, what)
+        print(what, " rover at (%.2f, %.2f) yaw %.1f" % [rover.x, rover.y, rad_to_deg(rover.yaw)])
     var at_goal := Vector2(rover.x, rover.y).distance_to(goal) < GOAL_RADIUS
     if at_goal and not _goal_reported:
         _goal_reported = true

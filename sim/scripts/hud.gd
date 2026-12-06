@@ -26,9 +26,10 @@ func _ready() -> void:
     _help.text = "\n".join([
         "LEGEND  green: AI path verified    red: AI path rejected",
         "        amber: trusted A* fallback  white: actual track",
+        "QNX MAP red: obstacle   orange: too steep   faint green: free",
         "",
         "click: set goal   right-drag: orbit   wheel: zoom   C: top view",
-        "R: new world   T: restart run   P: point cloud   H: hide help",
+        "R: new world   T: restart run   P: point cloud   G: QNX map   H: hide help",
         "faults  F: freeze sensor   L: drop link 3 s",
         "dev     M: manual drive (WASD, bypasses QNX)",
     ])

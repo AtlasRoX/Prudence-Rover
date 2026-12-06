@@ -21,6 +21,12 @@ const CMD := 101
 const PATH := 102
 const STATUS := 103
 const EVENT := 104
+const MAP := 105
+
+const MAP_UNKNOWN := 0
+const MAP_FREE := 1
+const MAP_OBSTACLE := 2
+const MAP_STEEP := 3
 
 const STATE_COLLIDED := 1 << 0
 const STATE_TIPPED := 1 << 1
@@ -157,3 +163,24 @@ static func parse_event(p: PackedByteArray) -> Dictionary:
     if p.size() < 1:
         return {}
     return {"level": p.decode_u8(0), "text": p.slice(1).get_string_from_utf8()}
+
+
+# Returns {x0, y0, cell, w, h, cells: PackedByteArray} or {}.
+static func parse_map(p: PackedByteArray) -> Dictionary:
+    if p.size() < 16:
+        return {}
+    var w := p.decode_u16(12)
+    var h := p.decode_u16(14)
+    if w == 0 or h == 0 or p.size() != 16 + w * h:
+        return {}
+    var cell := p.decode_float(8)
+    if not (cell > 0.01 and cell < 10.0):
+        return {}
+    return {
+        "x0": p.decode_float(0),
+        "y0": p.decode_float(4),
+        "cell": cell,
+        "w": w,
+        "h": h,
+        "cells": p.slice(16),
+    }

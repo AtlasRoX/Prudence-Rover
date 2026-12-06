@@ -33,8 +33,12 @@ enum sim_msg_type {
     SIM_CMD    = 101, /* sim_cmd_t, motor command, expected at >= 10 Hz        */
     SIM_PATH   = 102, /* sim_path_hdr_t + n * float[2], for the overlay        */
     SIM_STATUS = 103, /* UTF-8 text "key=value;key=value", for the HUD         */
-    SIM_EVENT  = 104  /* sim_event_hdr_t + UTF-8 text, for the HUD event log   */
+    SIM_EVENT  = 104, /* sim_event_hdr_t + UTF-8 text, for the HUD event log   */
+    SIM_MAP    = 105  /* sim_map_hdr_t + w*h uint8 classes, "what QNX sees"    */
 };
+
+/* SIM_MAP cell classes (same values as the elevation map) */
+enum sim_map_class { SIM_MAP_UNKNOWN = 0, SIM_MAP_FREE = 1, SIM_MAP_OBSTACLE = 2, SIM_MAP_STEEP = 3 };
 
 /* SIM_STATE flags */
 #define SIM_STATE_COLLIDED      (1u << 0) /* rover touched a rock or left the map  */
@@ -116,6 +120,12 @@ typedef struct {
     uint8_t level; /* enum sim_event_level, followed by UTF-8 text */
 } sim_event_hdr_t;
 
+typedef struct {
+    float    x0, y0;  /* world position of the min corner of cell (0, 0) */
+    float    cell_m;  /* cell edge length                                */
+    uint16_t w, h;    /* followed by w*h uint8, row-major, row 0 = min y */
+} sim_map_hdr_t;
+
 #pragma pack(pop)
 
 _Static_assert(sizeof(sim_hdr_t) == 16, "sim_hdr_t size");
@@ -126,5 +136,6 @@ _Static_assert(sizeof(sim_goal_t) == 8, "sim_goal_t size");
 _Static_assert(sizeof(sim_reset_t) == 4, "sim_reset_t size");
 _Static_assert(sizeof(sim_cmd_t) == 20, "sim_cmd_t size");
 _Static_assert(sizeof(sim_path_hdr_t) == 4, "sim_path_hdr_t size");
+_Static_assert(sizeof(sim_map_hdr_t) == 16, "sim_map_hdr_t size");
 
 #endif /* PRUDENCE_SIM_PROTOCOL_H */

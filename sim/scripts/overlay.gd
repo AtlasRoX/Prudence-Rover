@@ -12,8 +12,12 @@ const COL_TRACK := Color(0.95, 0.95, 0.95)
 const COL_POINTS := Color(0.30, 0.85, 1.00)
 const MAX_POINTS := 4096
 const MAX_TRACK := 3000
+const MAX_MAP_CELLS := 80 * 80
+# unknown (not drawn), free, obstacle, steep
+const MAP_COLORS := [Color(0, 0, 0, 0), Color(0.3, 0.95, 0.45, 0.33), Color(1.0, 0.15, 0.15, 0.6), Color(1.0, 0.55, 0.1, 0.5)]
 
 var terrain
+var _map: MultiMeshInstance3D
 
 var _paths := {}           # kind -> MeshInstance3D
 var _track := PackedVector3Array()
@@ -60,6 +64,25 @@ func _ready() -> void:
     _cloud.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
     add_child(_cloud)
 
+    # QNX elevation map tile: one translucent quad per known cell.
+    var qm := MultiMesh.new()
+    qm.transform_format = MultiMesh.TRANSFORM_3D
+    qm.use_colors = true
+    qm.mesh = PlaneMesh.new()
+    qm.instance_count = MAX_MAP_CELLS
+    qm.visible_instance_count = 0
+    var mmat := StandardMaterial3D.new()
+    mmat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+    mmat.vertex_color_use_as_albedo = true
+    mmat.vertex_color_is_srgb = true
+    mmat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+    mmat.cull_mode = BaseMaterial3D.CULL_DISABLED
+    _map = MultiMeshInstance3D.new()
+    _map.multimesh = qm
+    _map.material_override = mmat
+    _map.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+    add_child(_map)
+
 
 func clear_all() -> void:
     for kind in _paths:
@@ -67,6 +90,50 @@ func clear_all() -> void:
     _track.clear()
     (_track_mesh.mesh as ImmediateMesh).clear_surfaces()
     _cloud.multimesh.visible_instance_count = 0
+    _map.multimesh.visible_instance_count = 0
+
+
+# Map tile from QNX perception. Cells are row-major, row 0 = min world y.
+func set_map_tile(t: Dictionary) -> void:
+    var mm := _map.multimesh
+    var cells: PackedByteArray = t["cells"]
+    var w: int = t["w"]
+    var h: int = t["h"]
+    var cell: float = t["cell"]
+    var x0: float = t["x0"]
+    var y0: float = t["y0"]
+    var basis := Basis().scaled(Vector3(cell * 0.46, 1.0, cell * 0.46))  # PlaneMesh is 2x2
+    var k := 0
+    for r in h:
+        for c in w:
+            var cls := cells[r * w + c]
+            if cls == Proto.MAP_UNKNOWN or k >= MAX_MAP_CELLS:
+                continue
+            var wx := x0 + (c + 0.5) * cell
+            var wy := y0 + (r + 0.5) * cell
+            var gz := -wy
+            var top: float = terrain.height_at(wx, gz)
+            if cls != Proto.MAP_FREE:
+                top = _surface_top(wx, gz, top)
+            var pos := Vector3(wx, top + 0.05, gz)
+            mm.set_instance_transform(k, Transform3D(basis, pos))
+            mm.set_instance_color(k, MAP_COLORS[clampi(cls, 0, 3)])
+            k += 1
+    mm.visible_instance_count = k
+
+
+# Highest surface (rock top or ground) at a godot (x, z): obstacle cells sit on rocks.
+func _surface_top(x: float, z: float, ground: float) -> float:
+    var q := PhysicsRayQueryParameters3D.create(Vector3(x, ground + 5.0, z), Vector3(x, ground - 1.0, z))
+    var hit := get_world_3d().direct_space_state.intersect_ray(q)
+    if hit.is_empty():
+        return ground
+    var p: Vector3 = hit["position"]
+    return p.y
+
+
+func set_map_visible(on: bool) -> void:
+    _map.visible = on
 
 
 func set_goal(x: float, y: float) -> void:
@@ -93,9 +160,10 @@ func set_path(kind: int, verdict: int, points: PackedVector2Array) -> void:
 
 
 func add_track_point(gpos: Vector3) -> void:
-    if _track.size() > 0 and _track[_track.size() - 1].distance_to(gpos) < 0.15:
+    var flat := Vector3(gpos.x, 0.0, gpos.z)
+    if _track.size() > 0 and _track[_track.size() - 1].distance_to(flat) < 0.15:
         return
-    _track.append(Vector3(gpos.x, 0.0, gpos.z))
+    _track.append(flat)
     if _track.size() > MAX_TRACK:
         _track = _track.slice(_track.size() - MAX_TRACK)
     _ribbon(_track_mesh.mesh, _track, 0.07, COL_TRACK, 0.06)
@@ -116,10 +184,7 @@ func set_points_visible(on: bool) -> void:
 # Flat ribbon that follows the terrain at `lift` metres above it.
 func _ribbon(im: ImmediateMesh, pts: PackedVector3Array, width: float, col: Color, lift: float) -> void:
     im.clear_surfaces()
-    if pts.size() < 2:
-        return
-    im.surface_begin(Mesh.PRIMITIVE_TRIANGLES, _mat)
-    im.surface_set_color(col)
+    var verts := PackedVector3Array()
     for i in pts.size() - 1:
         var a := pts[i]
         var b := pts[i + 1]
@@ -131,12 +196,14 @@ func _ribbon(im: ImmediateMesh, pts: PackedVector3Array, width: float, col: Colo
         var a2 := _lift(a - side, lift)
         var b1 := _lift(b + side, lift)
         var b2 := _lift(b - side, lift)
-        im.surface_add_vertex(a1)
-        im.surface_add_vertex(b1)
-        im.surface_add_vertex(a2)
-        im.surface_add_vertex(b1)
-        im.surface_add_vertex(b2)
-        im.surface_add_vertex(a2)
+        for v in [a1, b1, a2, b1, b2, a2]:
+            verts.append(v)
+    if verts.is_empty():
+        return
+    im.surface_begin(Mesh.PRIMITIVE_TRIANGLES, _mat)
+    im.surface_set_color(col)
+    for v in verts:
+        im.surface_add_vertex(v)
     im.surface_end()
 
 
