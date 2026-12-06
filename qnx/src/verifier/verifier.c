@@ -513,7 +513,7 @@ static snap_t g_snap;      /* last consistent sensor read */
 static int g_sup_coid = -1;
 
 static uint64_t g_last_tick;
-static uint32_t g_hist[HIST_BUCKETS + 1], g_hist_n, g_jit_max;
+static uint32_t g_hist[HIST_BUCKETS + 1], g_hist_n, g_jit_max, g_jit_win;  /* g_jit_win: max since the last status */
 
 static void record_period(uint64_t t)
 {
@@ -521,6 +521,7 @@ static void record_period(uint64_t t)
         int64_t d = (int64_t)(t - g_last_tick) - CTL_PERIOD_NS;
         uint32_t us = (uint32_t)(llabs(d) / 1000);
         if (us > g_jit_max) g_jit_max = us;
+        if (us > g_jit_win) g_jit_win = us;
         uint32_t b = us / HIST_BUCKET_US;
         g_hist[b > HIST_BUCKETS ? HIST_BUCKETS : b]++;
         g_hist_n++;
@@ -704,14 +705,15 @@ static void send_overlay(void)
         send_path(SIM_PATH_EXECUTED, 0, NULL, 0);
         send_path(SIM_PATH_FALLBACK, 0, NULL, 0);
     }
-    char st[320];
+    char st[400];
     pthread_mutex_lock(&g_lock);
     int k = snprintf(st, sizeof st,
         "nav=%s;source=%s;ai_ok=%u;ai_rejected=%u;ai_rate_limited=%u;last_reject=%s;"
-        "astar_ms=%.1f;verify_ms=%.2f;ttc_stops=%u;ctl_jitter_us=p99 %u / max %u",
+        "astar_ms=%.1f;verify_ms=%.2f;ttc_stops=%u;ctl_jitter_us=p99 %u / max %u;ctl_jit_win_us=%u",
         NAV_NAMES[g_nav], SRC_NAMES[g_nav == NAV_DRIVING ? g_src : SRC_NONE],
         g_ai_ok, g_ai_rej, g_ai_limited, g_last_reject,
-        g_astar_ms, g_verify_ms, g_ttc_stops, jitter_p99(), g_jit_max);
+        g_astar_ms, g_verify_ms, g_ttc_stops, jitter_p99(), g_jit_max, g_jit_win);
+    g_jit_win = 0;
     pthread_mutex_unlock(&g_lock);
     to_sim(SIM_STATUS, st, (uint32_t)k);
 }

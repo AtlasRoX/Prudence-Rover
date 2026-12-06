@@ -65,6 +65,7 @@ static proc_t P[PROC_COUNT] = {
 
 static const char *g_bin = "/data/home/root/bin";
 static char **g_ai_args;
+static int g_demo;          /* -D: rover_io accepts demo controls from the sim */
 static int g_ai_argc;
 static const sensor_shm_t *g_sens;
 static int g_motor_fd = -1, g_rio_coid = -1;
@@ -122,6 +123,8 @@ static int start_proc(int id)
     char *argv[32];
     int argc = 0;
     argv[argc++] = path;
+    if (id == PROC_ROVER_IO && g_demo)
+        argv[argc++] = "-D";
     if (id == PROC_AI)
         for (int i = 0; i < g_ai_argc && argc < 31; i++)
             argv[argc++] = g_ai_args[i];
@@ -287,9 +290,10 @@ static void check(uint64_t t, uint32_t tick)
 int main(int argc, char **argv)
 {
     int opt;
-    while ((opt = getopt(argc, argv, "d:")) != -1) {
+    while ((opt = getopt(argc, argv, "d:D")) != -1) {
         if (opt == 'd') g_bin = optarg;
-        else { fprintf(stderr, "usage: supervisor [-d bin_dir] [-- ai_planner args]\n"); return 2; }
+        else if (opt == 'D') g_demo = 1;
+        else { fprintf(stderr, "usage: supervisor [-d bin_dir] [-D] [-- ai_planner args]\n"); return 2; }
     }
     g_ai_args = argv + optind;
     g_ai_argc = argc - optind;
@@ -366,7 +370,19 @@ int main(int argc, char **argv)
         }
         if (msg.type == _IO_CONNECT)
             MsgReply(rcvid, EOK, NULL, 0);
-        else if (msg.type == SUP_MSG_HEARTBEAT && info.msglen == sizeof(sup_heartbeat_t)) {
+        else if (msg.type == SUP_MSG_KILL_AI) {
+            /* Demo control relayed by rover_io: same effect as `slay ai_planner`. */
+            struct _client_info ci;
+            if (ConnectClientInfo(info.scoid, &ci, 0) == -1 || ci.cred.euid != 0) {
+                MsgError(rcvid, EPERM);
+            } else {
+                if (P[PROC_AI].pid > 0) {
+                    event(SIM_EVENT_ALARM, "demo: killing ai_planner (pid %d)", P[PROC_AI].pid);
+                    kill(P[PROC_AI].pid, SIGKILL);
+                }
+                MsgReply(rcvid, EOK, NULL, 0);
+            }
+        } else if (msg.type == SUP_MSG_HEARTBEAT && info.msglen == sizeof(sup_heartbeat_t)) {
             sup_heartbeat_t hb;
             memcpy(&hb, &msg, sizeof hb);
             /* Only the process we started for that slot may refresh it. */

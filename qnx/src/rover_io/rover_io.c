@@ -8,8 +8,13 @@
  *     a new scan arrives. It never blocks on a consumer.
  *   - Main thread: a QNX channel (name_attach "prudence/rover_io") that takes
  *     overlay frames from trusted processes and forwards them to the sim.
+ *     It keeps the latest STATUS values of every process.
+ *   - Status thread: the resource manager /dev/rover/status, a read-only
+ *     text file with those values (`cat /dev/rover/status`).
+ *   - With -D (demo), SIM_DEMO frames from the sim may set the AI's attack
+ *     mode or have the supervisor kill the AI. Without -D they are refused.
  *
- * Usage: rover_io [-p port] [-P priority]
+ * Usage: rover_io [-p port] [-P priority] [-D]
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -21,16 +26,23 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/dispatch.h>
+#include <sys/iofunc.h>
 #include <sys/iomsg.h>
 #include <sys/mman.h>
 #include <sys/neutrino.h>
+#include <sys/resmgr.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
 #include "prudence_ipc.h"
 
+#define STATUS_DEV  "/dev/rover/status"
+#define AI_MODE_FILE "/tmp/ai_mode"
+
 static sensor_shm_t *g_shm;
+static int g_demo;
 static pthread_mutex_t g_tx_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_client = -1;      /* guarded by g_tx_lock */
 static uint32_t g_tx_seq;      /* guarded by g_tx_lock */
@@ -115,11 +127,173 @@ static void notify_perception(uint32_t scan_count)
     }
 }
 
+/* ---- demo controls (SIM_DEMO, only with -D) ------------------------------ */
+
+static const char *const AI_MODES[] = { "normal", "naive", "rocks", "flood", "motor",
+                                        "stale", "replay", "garbage", NULL };
+
+static int handle_demo(const uint8_t *p, uint32_t len)
+{
+    char cmd[48];
+    if (!g_demo || len == 0 || len >= sizeof cmd)
+        return -1;
+    memcpy(cmd, p, len);
+    cmd[len] = 0;
+    for (uint32_t i = 0; i < len; i++)
+        if (!((cmd[i] >= 'a' && cmd[i] <= 'z') || cmd[i] == '_' || cmd[i] == '='))
+            return -1;
+
+    if (strncmp(cmd, "ai_mode=", 8) == 0) {
+        const char *mode = cmd + 8;
+        int known = 0;
+        for (int i = 0; AI_MODES[i]; i++)
+            known |= strcmp(mode, AI_MODES[i]) == 0;
+        if (!known)
+            return -1;
+        /* Write then rename, so the AI never reads half a word. */
+        FILE *f = fopen(AI_MODE_FILE ".tmp", "w");
+        if (!f)
+            return -1;
+        fprintf(f, "%s\n", mode);
+        fclose(f);
+        chmod(AI_MODE_FILE ".tmp", 0644);
+        if (rename(AI_MODE_FILE ".tmp", AI_MODE_FILE) != 0)
+            return -1;
+        printf("rover_io: demo: AI mode -> %s\n", mode);
+        return 0;
+    }
+    if (strcmp(cmd, "kill_ai") == 0) {
+        int coid = name_open(SUPERVISOR_NAME, 0);
+        uint16_t m = SUP_MSG_KILL_AI;
+        int rc = coid >= 0 ? MsgSend(coid, &m, sizeof m, NULL, 0) : -1;
+        if (coid >= 0)
+            name_close(coid);
+        printf("rover_io: demo: kill AI -> %s\n", rc == -1 ? strerror(errno) : "ok");
+        return rc == -1 ? -1 : 0;
+    }
+    return -1;
+}
+
+/* ---- latest STATUS values, served as /dev/rover/status ------------------- */
+
+#define KV_MAX 64
+static struct { char k[32]; char v[160]; } g_kv[KV_MAX];
+static int g_nkv;
+static pthread_mutex_t g_kv_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t g_status_msgs, g_tx_frames;
+static uint64_t g_start_ns;
+
+/* Merge "k=v;k=v" (not NUL-terminated) into the table. */
+static void status_merge(const char *text, uint32_t len)
+{
+    pthread_mutex_lock(&g_kv_lock);
+    g_status_msgs++;
+    uint32_t i = 0;
+    while (i < len) {
+        uint32_t s = i, eq = 0;
+        while (i < len && text[i] != ';') {
+            if (text[i] == '=' && !eq) eq = i;
+            i++;
+        }
+        if (eq > s && eq - s < sizeof g_kv[0].k) {
+            char k[32], v[160];
+            memcpy(k, text + s, eq - s);
+            k[eq - s] = 0;
+            uint32_t vl = i - eq - 1 < sizeof v - 1 ? i - eq - 1 : sizeof v - 1;
+            memcpy(v, text + eq + 1, vl);
+            v[vl] = 0;
+            int j = 0;
+            while (j < g_nkv && strcmp(g_kv[j].k, k) != 0) j++;
+            if (j < KV_MAX) {
+                if (j == g_nkv) g_nkv++;
+                snprintf(g_kv[j].k, sizeof g_kv[j].k, "%s", k);
+                snprintf(g_kv[j].v, sizeof g_kv[j].v, "%s", v);
+            }
+        }
+        i++;
+    }
+    pthread_mutex_unlock(&g_kv_lock);
+}
+
+static char g_status_text[8192];
+static size_t g_status_len;
+
+static void status_build(void)
+{
+    size_t n = 0, cap = sizeof g_status_text;
+    uint64_t up = (now_ns() - g_start_ns) / 1000000000ull;
+    n += (size_t)snprintf(g_status_text + n, cap - n,
+        "PRUDENCE rover status (QNX)   uptime %llu s\n"
+        "link              %s, %u scans, %u states in, %u frames out, %u rejected\n",
+        (unsigned long long)up, g_shm->link_up ? "up" : "down", g_shm->scan_count,
+        g_shm->state_count, g_tx_frames, g_shm->bad_frames);
+    pthread_mutex_lock(&g_kv_lock);
+    for (int i = 0; i < g_nkv && n < cap - 200; i++)
+        n += (size_t)snprintf(g_status_text + n, cap - n, "%-17s %s\n", g_kv[i].k, g_kv[i].v);
+    pthread_mutex_unlock(&g_kv_lock);
+    g_status_len = n < cap ? n : cap - 1;
+}
+
+static int status_read(resmgr_context_t *ctp, io_read_t *msg, RESMGR_OCB_T *ocb)
+{
+    int st = iofunc_read_verify(ctp, msg, ocb, NULL);
+    if (st != EOK)
+        return st;
+    if ((msg->i.xtype & _IO_XTYPE_MASK) != _IO_XTYPE_NONE)
+        return ENOSYS;
+    iofunc_ocb_t *o = (iofunc_ocb_t *)ocb;
+    if (o->offset == 0)
+        status_build();   /* a fresh snapshot for each read from the start */
+    size_t off = (size_t)o->offset, nbytes = 0;
+    if (off < g_status_len)
+        nbytes = g_status_len - off < msg->i.nbytes ? g_status_len - off : msg->i.nbytes;
+    o->offset += nbytes;
+    _IO_SET_READ_NBYTES(ctp, nbytes);
+    SETIOV(ctp->iov, g_status_text + off, nbytes);
+    return _RESMGR_NPARTS(nbytes > 0 ? 1 : 0);
+}
+
+static void *status_thread(void *arg)
+{
+    (void)arg;
+    set_prio(12);   /* telemetry: below everything that drives the rover */
+    static resmgr_connect_funcs_t cf;
+    static resmgr_io_funcs_t io;
+    static iofunc_attr_t attr;
+    dispatch_t *dpp = dispatch_create();
+    if (!dpp) {
+        perror("rover_io: dispatch_create");
+        return NULL;
+    }
+    iofunc_func_init(_RESMGR_CONNECT_NFUNCS, &cf, _RESMGR_IO_NFUNCS, &io);
+    io.read = status_read;
+    iofunc_attr_init(&attr, S_IFREG | 0444, NULL, NULL);
+    resmgr_attr_t rattr;
+    memset(&rattr, 0, sizeof rattr);
+    rattr.nparts_max = 1;
+    rattr.msg_max_size = 2048;
+    if (resmgr_attach(dpp, &rattr, STATUS_DEV, _FTYPE_ANY, 0, &cf, &io, &attr) == -1) {
+        perror("rover_io: resmgr_attach " STATUS_DEV);
+        return NULL;
+    }
+    printf("rover_io: %s ready\n", STATUS_DEV);
+    dispatch_context_t *ctp = dispatch_context_alloc(dpp);
+    for (;;) {
+        if ((ctp = dispatch_block(ctp)) == NULL) {
+            perror("rover_io: dispatch_block");
+            return NULL;
+        }
+        dispatch_handler(ctp);
+    }
+}
+
 /* Validate and publish one frame from the sim. Returns 0 if accepted. */
 static int handle_frame(const sim_hdr_t *h, const uint8_t *p)
 {
     uint64_t t = now_ns();
     switch (h->type) {
+    case SIM_DEMO:
+        return handle_demo(p, h->len);
     case SIM_HELLO: {
         if (h->len != sizeof(sim_hello_t))
             return -1;
@@ -263,10 +437,11 @@ static int allowed_to_sim(uint16_t t)
 int main(int argc, char **argv)
 {
     int prio = PRIO_ROVER_IO, opt;
-    while ((opt = getopt(argc, argv, "p:P:")) != -1) {
+    while ((opt = getopt(argc, argv, "p:P:D")) != -1) {
         if (opt == 'p') g_port = atoi(optarg);
         else if (opt == 'P') prio = atoi(optarg);
-        else { fprintf(stderr, "usage: rover_io [-p port] [-P priority]\n"); return 2; }
+        else if (opt == 'D') g_demo = 1;
+        else { fprintf(stderr, "usage: rover_io [-p port] [-P priority] [-D]\n"); return 2; }
     }
     signal(SIGPIPE, SIG_IGN);
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -304,11 +479,16 @@ int main(int argc, char **argv)
     }
     int sup_coid = -1;
 
+    g_start_ns = now_ns();
     pthread_t tid;
     if (pthread_create(&tid, NULL, rx_thread, NULL) != 0) {
         perror("rover_io: pthread_create");
         return 1;
     }
+    pthread_t stid;
+    pthread_create(&stid, NULL, status_thread, NULL);
+    if (g_demo)
+        printf("rover_io: demo controls enabled (-D)\n");
     set_prio(prio);
 
     static union {
@@ -354,7 +534,11 @@ int main(int argc, char **argv)
             MsgError(rcvid, EINVAL);
             continue;
         }
+        if (msg.to_sim.sim_type == SIM_STATUS)
+            status_merge((const char *)msg.raw + sizeof(rio_to_sim_t), msg.to_sim.len);
         int rc = send_frame(msg.to_sim.sim_type, msg.raw + sizeof(rio_to_sim_t), msg.to_sim.len);
+        if (rc == 0)
+            g_tx_frames++;
         MsgReply(rcvid, rc == 0 ? EOK : ENOTCONN, NULL, 0);
     }
 }

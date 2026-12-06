@@ -16,6 +16,7 @@ const STATE := 2
 const SCAN := 3
 const GOAL := 4
 const RESET := 5
+const DEMO := 6   # demo control text, only if rover_io runs with -D
 # QNX -> simulator
 const CMD := 101
 const PATH := 102
@@ -116,6 +117,11 @@ static func reset(world_seed: int) -> PackedByteArray:
     var b := StreamPeerBuffer.new()
     b.put_u32(world_seed)
     return b.data_array
+
+
+# "ai_mode=<mode>" or "kill_ai"
+static func demo(text: String) -> PackedByteArray:
+    return text.to_ascii_buffer()
 
 
 # Returns {v, omega, estop, t_us} or {} if the payload is malformed.

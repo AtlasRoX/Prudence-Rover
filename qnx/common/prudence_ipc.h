@@ -172,6 +172,10 @@ typedef struct {
     uint16_t id;    /* enum proc_id      */
 } sup_heartbeat_t;
 
+/* Demo control (rover_io -> supervisor, root only): kill the AI planner,
+ * as `slay ai_planner` would. */
+#define SUP_MSG_KILL_AI 0x2202
+
 static inline void heartbeat_msg(int *coid, int id)
 {
     if (*coid < 0)

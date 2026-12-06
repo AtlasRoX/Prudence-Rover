@@ -28,6 +28,8 @@ enum sim_msg_type {
     SIM_SCAN   = 3,   /* sim_scan_hdr_t + n * float[3], 10 Hz                  */
     SIM_GOAL   = 4,   /* sim_goal_t, on connect and whenever the goal changes  */
     SIM_RESET  = 5,   /* sim_reset_t, new world: drop the map                  */
+    SIM_DEMO   = 6,   /* UTF-8 text, demo control: "ai_mode=<mode>" or
+                         "kill_ai". Ignored unless rover_io runs with -D.     */
 
     /* QNX -> simulator */
     SIM_CMD    = 101, /* sim_cmd_t, motor command, expected at >= 10 Hz        */

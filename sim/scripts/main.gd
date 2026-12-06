@@ -9,6 +9,9 @@
 #   --top-view=1                            start in the top-down camera
 #   --freeze-at=12 --freeze-for=3           freeze the depth sensor (fault test)
 #   --log=1                                 print a 1 s status line and every event
+#   --chain=1                               after each goal, pick a new one ahead
+#   --scenario=demo                         play every demo scene on a timeline
+#                                           (needs rover_io -D on QNX)
 extends Node3D
 
 const Proto = preload("res://scripts/protocol.gd")
@@ -36,6 +39,29 @@ var top_view := false
 var freeze_at := 0.0
 var freeze_for := 3.0
 var log_stdout := false
+var chain_goals := false
+var scenario := ""
+
+# Demo timeline: [seconds, action, argument]. Actions: caption, mode (AI
+# attack mode), kill (the AI process), freeze (sensor, seconds), graph.
+const DEMO_SCENES := [
+    [1.0, "caption", "1  The AI suggests a path. QNX verifies it before the rover moves."],
+    [1.0, "mode", "normal"],
+    [16.0, "caption", "2  Attack: the AI aims at a rock"],
+    [16.0, "mode", "rocks"],
+    [28.0, "caption", "3  Attack: the AI tries to reach the motors (EPERM)"],
+    [28.0, "mode", "motor"],
+    [34.0, "caption", "4  Attack: the AI floods the verifier"],
+    [34.0, "mode", "flood"],
+    [40.0, "mode", "normal"],
+    [42.0, "caption", "5  The AI process is killed. QNX restarts it."],
+    [42.0, "kill", ""],
+    [54.0, "caption", "6  Fault: the depth sensor freezes"],
+    [54.0, "freeze", "3"],
+    [64.0, "caption", "7  Control loop timing on QNX"],
+    [64.0, "graph", "1"],
+    [76.0, "caption", ""],
+]
 
 var terrain
 var rocks
@@ -70,6 +96,11 @@ var _freeze_ms := -1          # when the sensor froze, for the e-stop latency
 var _estop_seen := false
 var _log_t := 0.0
 var _unfreeze_at_ms := 0
+var _ai_mode := "normal"
+var _scene_i := 0
+var _estop_latency_ms := -1
+var _chain_at_ms := 0
+var _goals_reached := 0
 
 
 func _ready() -> void:
@@ -125,6 +156,10 @@ func _parse_args() -> void:
             "freeze-at": freeze_at = float(kv[1])
             "freeze-for": freeze_for = float(kv[1])
             "log": log_stdout = kv[1] != "0"
+            "chain": chain_goals = kv[1] != "0"
+            "scenario":
+                scenario = kv[1]
+                chain_goals = true
 
 
 func _build_environment() -> void:
@@ -230,6 +265,7 @@ func _on_message(type: int, payload: PackedByteArray) -> void:
                 _estop_seen = true
                 if _freeze_ms >= 0:
                     var ms := Time.get_ticks_msec() - _freeze_ms
+                    _estop_latency_ms = ms
                     hud.log_event(2, "E-STOP %d ms after sensor freeze" % ms)
                     print("E-STOP %d ms after sensor freeze" % ms)
             elif not _cmd_estop:
@@ -241,7 +277,10 @@ func _on_message(type: int, payload: PackedByteArray) -> void:
                 overlay.set_path(p["kind"], p["verdict"], p["points"])
         Proto.STATUS:
             # Several QNX processes report; each owns its own keys.
-            _status.merge(Proto.parse_status(payload), true)
+            var st := Proto.parse_status(payload)
+            _status.merge(st, true)
+            if st.has("ctl_jit_win_us"):
+                hud.push_jitter(float(st["ctl_jit_win_us"]))
         Proto.MAP:
             var t := Proto.parse_map(payload)
             if t.is_empty():
@@ -252,6 +291,7 @@ func _on_message(type: int, payload: PackedByteArray) -> void:
             var e := Proto.parse_event(payload)
             if not e.is_empty():
                 hud.log_event(e["level"], e["text"])
+                _show_verdict(e["text"])
                 if log_stdout:
                     print("[%.1f] QNX: %s" % [_elapsed(), e["text"]])
         _:
@@ -281,6 +321,16 @@ func _unhandled_input(event: InputEvent) -> void:
             KEY_M:
                 manual = not manual
                 hud.log_event(1, "manual drive %s" % ("ON (bypasses QNX)" if manual else "OFF"))
+            KEY_1: _set_ai_mode("normal")
+            KEY_2: _set_ai_mode("rocks")
+            KEY_3: _set_ai_mode("flood")
+            KEY_4: _set_ai_mode("motor")
+            KEY_5: _set_ai_mode("garbage")
+            KEY_6: _set_ai_mode("stale")
+            KEY_7: _set_ai_mode("replay")
+            KEY_8: _set_ai_mode("naive")
+            KEY_K: _kill_ai()
+            KEY_J: hud.toggle_graph()
             KEY_F:
                 _set_frozen(not sensor_frozen)
             KEY_L:
@@ -322,7 +372,15 @@ func _physics_process(dt: float) -> void:
     var at_goal := Vector2(rover.x, rover.y).distance_to(goal) < GOAL_RADIUS
     if at_goal and not _goal_reported:
         _goal_reported = true
+        _goals_reached += 1
         hud.log_event(0, "goal reached")
+        if log_stdout:
+            print("[%.1f] GOAL %d reached, collisions %d" % [_elapsed(), _goals_reached, _collisions])
+        if chain_goals:
+            _chain_at_ms = Time.get_ticks_msec() + 2000
+    if _chain_at_ms > 0 and Time.get_ticks_msec() >= _chain_at_ms:
+        _chain_at_ms = 0
+        _next_goal()
 
     if _tick % STATE_EVERY == 0:
         var flags := 0
@@ -348,6 +406,10 @@ func _process(delta: float) -> void:
         _update_hud()
 
     var elapsed := _elapsed()
+    if scenario == "demo":
+        while _scene_i < DEMO_SCENES.size() and elapsed >= float(DEMO_SCENES[_scene_i][0]):
+            _run_scene_step(DEMO_SCENES[_scene_i])
+            _scene_i += 1
     if freeze_at > 0.0 and elapsed >= freeze_at and not sensor_frozen:
         freeze_at = 0.0
         _set_frozen(true)
@@ -382,6 +444,89 @@ func _elapsed() -> float:
     return (Time.get_ticks_msec() - _start_ms) / 1000.0
 
 
+# Demo controls. They only change what the untrusted AI does (or kill it);
+# QNX accepts them only when rover_io runs with -D.
+func _set_ai_mode(mode: String) -> void:
+    _ai_mode = mode
+    link.send(Proto.DEMO, Proto.demo("ai_mode=" + mode))
+    hud.log_event(1 if mode != "normal" else 0, "demo: AI mode -> %s" % mode)
+    if log_stdout:
+        print("[%.1f] DEMO ai_mode=%s" % [_elapsed(), mode])
+
+
+func _kill_ai() -> void:
+    link.send(Proto.DEMO, Proto.demo("kill_ai"))
+    hud.log_event(2, "demo: kill the AI process")
+    if log_stdout:
+        print("[%.1f] DEMO kill_ai" % _elapsed())
+
+
+func _run_scene_step(step: Array) -> void:
+    var action: String = step[1]
+    var arg: String = step[2]
+    match action:
+        "caption":
+            hud.set_caption(arg)
+            if log_stdout and arg != "":
+                print("[%.1f] SCENE %s" % [_elapsed(), arg])
+        "mode": _set_ai_mode(arg)
+        "kill": _kill_ai()
+        "freeze":
+            _set_frozen(true)
+            _unfreeze_at_ms = Time.get_ticks_msec() + int(float(arg) * 1000.0)
+        "graph": hud.show_graph(arg == "1")
+
+
+# Next goal 14..22 m ahead of the rover (within 70 degrees), clear of rocks.
+func _next_goal() -> void:
+    var rng := RandomNumberGenerator.new()
+    rng.seed = world_seed * 131 + _goals_reached * 7919
+    var half := TerrainScript.SIZE_M * 0.5 - 4.0
+    for i in 300:
+        var ang: float = rover.yaw + rng.randf_range(-1.2, 1.2) if i < 150 else rng.randf_range(-PI, PI)
+        var dist := rng.randf_range(14.0, 22.0)
+        var gx: float = rover.x + cos(ang) * dist
+        var gy: float = rover.y + sin(ang) * dist
+        if absf(gx) < half and absf(gy) < half and rocks.clearance(gx, -gy, 0.6) > 0.8 \
+                and _flat_around(gx, gy, 3.0):
+            _set_goal(gx, gy)
+            hud.log_event(0, "new goal (%.1f, %.1f)" % [gx, gy])
+            return
+
+
+# Ground within r of (x, y) (world frame) is gentle: no crater rim to cross.
+func _flat_around(x: float, y: float, r: float) -> bool:
+    for k in 12:
+        var a := TAU * k / 12.0
+        for d in [0.0, r * 0.5, r]:
+            var px: float = x + cos(a) * d
+            var pz: float = -(y + sin(a) * d)
+            var dzx: float = terrain.height_at(px + 0.25, pz) - terrain.height_at(px - 0.25, pz)
+            var dzz: float = terrain.height_at(px, pz + 0.25) - terrain.height_at(px, pz - 0.25)
+            if rad_to_deg(atan(sqrt(dzx * dzx + dzz * dzz) / 0.5)) > 12.0:
+                return false
+    return true
+
+
+# The verifier's latest decision, big and short-lived, from its events.
+func _show_verdict(text: String) -> void:
+    if text.begins_with("AI path REJECTED") or text.begins_with("AI message REJECTED"):
+        # "AI path REJECTED: CLEARANCE 0.67 (limit 0.75) at 4.3 m -> fallback"
+        var parts := text.replace(" -> fallback", "").split(": ", true, 1)
+        hud.set_verdict(parts[0].to_upper() + ("
+" + parts[1] if parts.size() > 1 else ""), Color(1, 0.3, 0.3))
+    elif text.begins_with("AI FLOOD"):
+        hud.set_verdict("AI FLOOD: RATE LIMITED", Color(1, 0.3, 0.3))
+    elif text.begins_with("DENIED open"):
+        hud.set_verdict("AI TRIED THE MOTORS: EPERM", Color(1, 0.3, 0.3))
+    elif text.begins_with("following AI"):
+        hud.set_verdict("AI PATH VERIFIED: EXECUTING", Color(0.3, 1, 0.45))
+    elif text.begins_with("following A*"):
+        hud.set_verdict("TRUSTED A* FALLBACK (VERIFIED)", Color(1, 0.7, 0.2))
+    elif text.find("died") >= 0 or text.find("hung") >= 0:
+        hud.set_verdict(text.to_upper(), Color(1, 0.7, 0.2))
+
+
 # Sensor-freeze fault: scans stop, state keeps flowing. QNX must notice.
 func _set_frozen(on: bool) -> void:
     sensor_frozen = on
@@ -404,6 +549,49 @@ func _handle_click(pos: Vector2) -> void:
     hud.log_event(0, "goal set to (%.1f, %.1f)" % [p.x, -p.z])
 
 
+func _s(key: String) -> String:
+    return str(_status.get(key, "-"))
+
+
+# Right panel: everything here is reported by the QNX processes.
+func _dashboard() -> String:
+    if _status.is_empty():
+        return "QNX  (no status yet)"
+    var ok := int(_status.get("ai_ok", "0"))
+    var rej := int(_status.get("ai_rejected", "0"))
+    var rate := "%.0f%%" % (100.0 * ok / (ok + rej)) if ok + rej > 0 else "-"
+    var lines: Array[String] = [
+        "QNX 8.0   every decision below is made on QNX",
+        "",
+        "SAFETY",
+        "  supervisor   %s" % _s("supervisor"),
+        "  e-stops      %s" % _s("estops"),
+        "  motor        %s   dead-man trips %s" % [_s("motor"), _s("deadman_trips")],
+        "  motor denied %s (EPERM to non-root)" % _s("motor_denied"),
+        "  e-stop delay %s" % ("%d ms after sensor freeze" % _estop_latency_ms if _estop_latency_ms >= 0 else "-"),
+        "",
+        "NAVIGATION",
+        "  state        %s" % _s("nav"),
+        "  following    %s" % _s("source"),
+        "  TTC stops    %s" % _s("ttc_stops"),
+        "",
+        "AI PLANNER  untrusted, uid 1000, no abilities",
+        "  mode         %s%s" % [_ai_mode, "" if _ai_mode == "normal" else "  (ATTACK)"],
+        "  verified     %d   rejected %d   accepted %s" % [ok, rej, rate],
+        "  rate-limited %s" % _s("ai_rate_limited"),
+        "  last reject  %s" % _s("last_reject"),
+        "",
+        "TIMING",
+        "  control jitter %s us" % _s("ctl_jitter_us"),
+        "  A* %s ms   verify %s ms   perception %s ms" % [_s("astar_ms"), _s("verify_ms"), _s("perc_ms")],
+        "",
+        "PROCESSES  restarts",
+        "  %s" % _s("restarts"),
+        "MAP  %s known, %s integrated" % [_s("map_known"), _s("perception")],
+    ]
+    return "\n".join(lines)
+
+
 func _update_hud() -> void:
     var link_txt := "DOWN"
     if link.is_dropped():
@@ -422,12 +610,7 @@ func _update_hud() -> void:
         "world    seed %d   collisions %d   scans %d" % [world_seed, _collisions, _scan_count],
     ]))
 
-    var lines: Array[String] = ["QNX STATUS"]
-    if _status.is_empty():
-        lines.append("(no status yet)")
-    for k in _status:
-        lines.append("%s  %s" % [k, _status[k]])
-    hud.set_right("\n".join(lines))
+    hud.set_right(_dashboard())
 
     if rover.collided:
         hud.set_banner("COLLISION", Color(1, 0.3, 0.3))
@@ -437,6 +620,8 @@ func _update_hud() -> void:
         hud.set_banner("E-STOP (QNX)", Color(1, 0.3, 0.3))
     elif _watchdog and not manual:
         hud.set_banner("NO COMMAND: WHEELS STOPPED", Color(1, 0.75, 0.25))
+    elif _status.get("nav", "") == "NO SAFE PATH":
+        hud.set_banner("NO SAFE PATH: HOLDING", Color(1, 0.75, 0.25))
     elif _goal_reported:
         hud.set_banner("GOAL REACHED", Color(0.3, 1, 0.45))
     else:
