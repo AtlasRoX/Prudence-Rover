@@ -1,0 +1,31 @@
+# Third-party models: not our assets, must never be committed
+models/
+
+# Build output
+build/
+*.o
+*.a
+*.so
+qnx/out/
+
+# QNX / QEMU images and SDP
+*.img
+*.ifs
+qnx-image/
+qnx800/
+
+# Godot
+sim/.godot/
+sim/export/
+
+# Python / AI
+__pycache__/
+*.pyc
+.venv/
+ai/data/
+ai/*.pt
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
