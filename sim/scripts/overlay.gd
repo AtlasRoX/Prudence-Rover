@@ -1,0 +1,190 @@
+# 3D overlay: AI proposal / verified / fallback paths, the rover's actual
+# track, the goal flag and the live point cloud.
+extends Node3D
+
+const Proto = preload("res://scripts/protocol.gd")
+
+const COL_ACCEPTED := Color(0.20, 0.95, 0.35)
+const COL_REJECTED := Color(1.00, 0.18, 0.18)
+const COL_FALLBACK := Color(1.00, 0.66, 0.10)
+const COL_EXECUTED := Color(0.20, 0.95, 0.35)
+const COL_TRACK := Color(0.95, 0.95, 0.95)
+const COL_POINTS := Color(0.30, 0.85, 1.00)
+const MAX_POINTS := 4096
+const MAX_TRACK := 3000
+
+var terrain
+
+var _paths := {}           # kind -> MeshInstance3D
+var _track := PackedVector3Array()
+var _track_mesh: MeshInstance3D
+var _goal: Node3D
+var _cloud: MultiMeshInstance3D
+var _mat: StandardMaterial3D
+
+
+func _ready() -> void:
+    _mat = StandardMaterial3D.new()
+    _mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+    _mat.vertex_color_use_as_albedo = true
+    _mat.vertex_color_is_srgb = true
+    _mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+
+    for kind in [Proto.PATH_AI_PROPOSAL, Proto.PATH_EXECUTED, Proto.PATH_FALLBACK]:
+        var mi := MeshInstance3D.new()
+        mi.mesh = ImmediateMesh.new()
+        mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+        add_child(mi)
+        _paths[kind] = mi
+    _track_mesh = MeshInstance3D.new()
+    _track_mesh.mesh = ImmediateMesh.new()
+    _track_mesh.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+    add_child(_track_mesh)
+
+    _goal = _make_goal()
+    add_child(_goal)
+
+    var mm := MultiMesh.new()
+    mm.transform_format = MultiMesh.TRANSFORM_3D
+    var dot := BoxMesh.new()
+    dot.size = Vector3(0.05, 0.05, 0.05)
+    mm.mesh = dot
+    mm.instance_count = MAX_POINTS
+    mm.visible_instance_count = 0
+    var pm := StandardMaterial3D.new()
+    pm.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+    pm.albedo_color = COL_POINTS
+    _cloud = MultiMeshInstance3D.new()
+    _cloud.multimesh = mm
+    _cloud.material_override = pm
+    _cloud.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+    add_child(_cloud)
+
+
+func clear_all() -> void:
+    for kind in _paths:
+        (_paths[kind].mesh as ImmediateMesh).clear_surfaces()
+    _track.clear()
+    (_track_mesh.mesh as ImmediateMesh).clear_surfaces()
+    _cloud.multimesh.visible_instance_count = 0
+
+
+func set_goal(x: float, y: float) -> void:
+    _goal.position = Vector3(x, terrain.height_at(x, -y), -y)
+
+
+# points: world (x, y). An accepted AI proposal and the executed path are
+# green, a rejected AI proposal is red, the A* fallback is amber.
+func set_path(kind: int, verdict: int, points: PackedVector2Array) -> void:
+    if not _paths.has(kind):
+        return
+    var col := COL_EXECUTED
+    var width := 0.22
+    if kind == Proto.PATH_AI_PROPOSAL:
+        col = COL_REJECTED if verdict == Proto.VERDICT_REJECTED else COL_ACCEPTED
+        width = 0.16
+    elif kind == Proto.PATH_FALLBACK:
+        col = COL_FALLBACK
+        width = 0.2
+    var pts := PackedVector3Array()
+    for p in points:
+        pts.append(Vector3(p.x, 0.0, -p.y))
+    _ribbon(_paths[kind].mesh, _densify(pts, 0.4), width, col, 0.12 + 0.02 * kind)
+
+
+func add_track_point(gpos: Vector3) -> void:
+    if _track.size() > 0 and _track[_track.size() - 1].distance_to(gpos) < 0.15:
+        return
+    _track.append(Vector3(gpos.x, 0.0, gpos.z))
+    if _track.size() > MAX_TRACK:
+        _track = _track.slice(_track.size() - MAX_TRACK)
+    _ribbon(_track_mesh.mesh, _track, 0.07, COL_TRACK, 0.06)
+
+
+func set_points(points_g: PackedVector3Array) -> void:
+    var n := mini(points_g.size(), MAX_POINTS)
+    var mm := _cloud.multimesh
+    for i in n:
+        mm.set_instance_transform(i, Transform3D(Basis(), points_g[i]))
+    mm.visible_instance_count = n
+
+
+func set_points_visible(on: bool) -> void:
+    _cloud.visible = on
+
+
+# Flat ribbon that follows the terrain at `lift` metres above it.
+func _ribbon(im: ImmediateMesh, pts: PackedVector3Array, width: float, col: Color, lift: float) -> void:
+    im.clear_surfaces()
+    if pts.size() < 2:
+        return
+    im.surface_begin(Mesh.PRIMITIVE_TRIANGLES, _mat)
+    im.surface_set_color(col)
+    for i in pts.size() - 1:
+        var a := pts[i]
+        var b := pts[i + 1]
+        var d := Vector3(b.x - a.x, 0.0, b.z - a.z)
+        if d.length() < 1e-4:
+            continue
+        var side := Vector3(-d.z, 0.0, d.x).normalized() * (width * 0.5)
+        var a1 := _lift(a + side, lift)
+        var a2 := _lift(a - side, lift)
+        var b1 := _lift(b + side, lift)
+        var b2 := _lift(b - side, lift)
+        im.surface_add_vertex(a1)
+        im.surface_add_vertex(b1)
+        im.surface_add_vertex(a2)
+        im.surface_add_vertex(b1)
+        im.surface_add_vertex(b2)
+        im.surface_add_vertex(a2)
+    im.surface_end()
+
+
+func _lift(p: Vector3, lift: float) -> Vector3:
+    return Vector3(p.x, terrain.height_at(p.x, p.z) + lift, p.z)
+
+
+func _densify(pts: PackedVector3Array, step: float) -> PackedVector3Array:
+    var out := PackedVector3Array()
+    for i in pts.size():
+        if i > 0:
+            var a := pts[i - 1]
+            var b := pts[i]
+            var k := int(a.distance_to(b) / step)
+            for s in range(1, k):
+                out.append(a.lerp(b, float(s) / k))
+        out.append(pts[i])
+    return out
+
+
+func _make_goal() -> Node3D:
+    var root := Node3D.new()
+    var amber := StandardMaterial3D.new()
+    amber.albedo_color = Color(0.91, 0.64, 0.24)
+    amber.emission_enabled = true
+    amber.emission = Color(0.91, 0.64, 0.24) * 0.4
+    var pole := MeshInstance3D.new()
+    var pc := CylinderMesh.new()
+    pc.top_radius = 0.03
+    pc.bottom_radius = 0.03
+    pc.height = 2.0
+    pole.mesh = pc
+    pole.position = Vector3(0.0, 1.0, 0.0)
+    pole.material_override = amber
+    root.add_child(pole)
+    var flag := MeshInstance3D.new()
+    var fb := BoxMesh.new()
+    fb.size = Vector3(0.6, 0.35, 0.02)
+    flag.mesh = fb
+    flag.position = Vector3(0.3, 1.8, 0.0)
+    flag.material_override = amber
+    root.add_child(flag)
+    var ring := MeshInstance3D.new()
+    var tm := TorusMesh.new()
+    tm.inner_radius = 0.7
+    tm.outer_radius = 0.8
+    ring.mesh = tm
+    ring.position = Vector3(0.0, 0.05, 0.0)
+    ring.material_override = amber
+    root.add_child(ring)
+    return root

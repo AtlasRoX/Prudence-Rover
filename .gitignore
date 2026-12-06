@@ -29,3 +29,9 @@ ai/*.pt
 .DS_Store
 Thumbs.db
 .vscode/
+
+# QNX installer
+*.run
+
+# Local build output
+qnx/**/out/
