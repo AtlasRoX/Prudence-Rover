@@ -88,6 +88,14 @@ static void test_unknown(void)
     world(EM_FREE);
     set_box(3.0f, -0.5f, 3.5f, 0.0f, EM_UNKNOWN, 0);
     expect(line(10, 0.5f, 0.5f), VF_UNKNOWN, "0.75 m unseen patch");
+
+    world(EM_FREE);
+    set_box(3.0f, 0.25f, 3.5f, 0.75f, EM_UNKNOWN, 0);
+    expect(line(10, 0.5f, 0.5f), VF_UNKNOWN, "unseen patch beside the path, under the body");
+
+    world(EM_FREE);
+    set_box(3.0f, 1.0f, 3.5f, 1.5f, EM_UNKNOWN, 0);
+    expect(line(10, 0.5f, 0.5f), VF_OK, "unseen patch clear of the body");
 }
 
 static void test_tilt(void)

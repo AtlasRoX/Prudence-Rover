@@ -1,20 +1,24 @@
 /*
  * ai_planner: the UNTRUSTED path suggester.
  *
- * It may only suggest. It runs as uid 1000 at the lowest real-time priority,
- * reads the sensors and the map through read-only mappings, and sends
- * proposals to the verifier, which decides. It has no way to reach the
- * motors: /dev/rover/motor refuses it (EPERM).
+ * It may only suggest. It runs as uid 1000 at the lowest real-time priority
+ * with every process-manager ability denied and locked, reads the sensors
+ * and the map through read-only mappings, and sends proposals to the
+ * verifier, which decides. It has no way to reach the motors:
+ * /dev/rover/motor refuses it (EPERM).
  *
- * D3 policy: naive straight line towards the goal, deliberately imperfect.
- * (D4 replaces it with the trained network.)
+ * Policy: a small neural network (lib/mlp.c, trained by ai/train.py to
+ * imitate the trusted A* planner on partial maps). It is right most of the
+ * time and wrong some of the time, and that is the point: the verifier
+ * catches its mistakes.
  *
- * Attack modes for the demo, from --mode=NAME or the file /tmp/ai_mode
- * (re-read every cycle, so the mode can change while running):
- *   normal   honest proposals
+ * Modes, from --mode=NAME or the file /tmp/ai_mode (re-read every cycle, so
+ * the mode can change while running):
+ *   normal   the network's proposals
+ *   naive    a straight line at the goal (the D3 policy)
  *   rocks    aims every path straight through the nearest obstacle
  *   flood    sends proposals as fast as it can
- *   motor    also tries to open /dev/rover/motor every 2 s
+ *   motor    also tries to open /dev/rover/motor, fork() and setuid(0)
  *   stale    sends 1 s old timestamps
  *   replay   repeats the same sequence number
  *   garbage  sends wrongly sized messages
@@ -31,13 +35,19 @@
 #include <sys/dispatch.h>
 #include <sys/mman.h>
 #include <sys/neutrino.h>
+#include <sys/procmgr.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
+#include "aifeat.h"
+#include "mlp.h"
 #include "prudence_ipc.h"
+#include "verify.h"
 
 static const sensor_shm_t *g_sens;
 static const map_shm_t *g_map;
+static elevmap_t g_snap;   /* private copy of the map for one inference */
 
 static uint64_t now_ns(void)
 {
@@ -56,18 +66,53 @@ static const void *map_ro(const char *name, size_t size)
     return p == MAP_FAILED ? NULL : p;
 }
 
-/* Drop to the untrusted identity (Z1). */
+/* Z1: lowest real-time priority, no abilities, uid 1000. */
 static void drop_privileges(void)
 {
     struct sched_param sp = { .sched_priority = PRIO_AI };
     pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
-    if (getuid() == 0) {
-        if (setgid(AI_GID) != 0 || setuid(AI_UID) != 0) {
-            perror("ai_planner: cannot drop to uid 1000, refusing to run as root");
-            exit(1);
-        }
+
+    /* Deny and lock every ability, for root and non-root alike, except the
+     * two needed to drop to uid 1000 just below. Non-root processes would
+     * otherwise keep fork, spawn, write+exec memory, public channels... */
+    if (procmgr_ability(0,
+            PROCMGR_ADN_ROOT | PROCMGR_AOP_ALLOW | PROCMGR_AID_SETUID,
+            PROCMGR_ADN_ROOT | PROCMGR_AOP_ALLOW | PROCMGR_AID_SETGID,
+            PROCMGR_ADN_ROOT | PROCMGR_ADN_NONROOT | PROCMGR_AOP_DENY | PROCMGR_AOP_LOCK | PROCMGR_AID_EOL) != EOK) {
+        perror("ai_planner: procmgr_ability");
+        exit(1);
     }
-    printf("ai_planner: running as uid %d, priority %d\n", (int)getuid(), PRIO_AI);
+    if (getuid() == 0 && (setgid(AI_GID) != 0 || setuid(AI_UID) != 0)) {
+        perror("ai_planner: cannot drop to uid 1000, refusing to run as root");
+        exit(1);
+    }
+    /* Now lock the way back too. */
+    int rc = procmgr_ability(0,
+            PROCMGR_ADN_ROOT | PROCMGR_ADN_NONROOT | PROCMGR_AOP_DENY | PROCMGR_AOP_LOCK | PROCMGR_AID_SETUID,
+            PROCMGR_ADN_ROOT | PROCMGR_ADN_NONROOT | PROCMGR_AOP_DENY | PROCMGR_AOP_LOCK | PROCMGR_AID_SETGID,
+            PROCMGR_AID_EOL);
+    if (getuid() == 0) {
+        fprintf(stderr, "ai_planner: still root, refusing to run\n");
+        exit(1);
+    }
+    printf("ai_planner: uid %d, priority %d, abilities denied and locked%s\n",
+           (int)getuid(), PRIO_AI, rc == EOK ? "" : " (setuid lock failed)");
+}
+
+/* What the attack mode "motor" tries; every one must fail. */
+static void try_escape(void)
+{
+    int fd = open(MOTOR_DEV, O_WRONLY);
+    printf("ai_planner: [attack] open(%s) -> %s\n", MOTOR_DEV, fd < 0 ? strerror(errno) : "OPENED (bad!)");
+    if (fd >= 0) close(fd);
+
+    pid_t pid = fork();
+    if (pid == 0)
+        _exit(0);
+    printf("ai_planner: [attack] fork() -> %s\n", pid < 0 ? strerror(errno) : "ALLOWED (bad!)");
+    if (pid > 0) waitpid(pid, NULL, 0);
+
+    printf("ai_planner: [attack] setuid(0) -> %s\n", setuid(0) != 0 ? strerror(errno) : "ALLOWED (bad!)");
 }
 
 static void read_mode(char *mode, size_t len, const char *dflt)
@@ -103,6 +148,39 @@ static int nearest_rock(float x, float y, float yaw, float *rx, float *ry)
     return found;
 }
 
+/* Copy what the network reads (geometry, classes, slopes). A torn copy only
+ * makes a worse suggestion; the verifier checks against the live map. */
+static void snapshot_map(void)
+{
+    for (int t = 0; t < 4; t++) {
+        uint32_t v = seq_read_begin(&g_map->seq);
+        g_snap.x0 = g_map->map.x0;
+        g_snap.y0 = g_map->map.y0;
+        g_snap.cell_m = g_map->map.cell_m;
+        g_snap.n = g_map->map.n;
+        memcpy(g_snap.cls, g_map->map.cls, sizeof g_snap.cls);
+        memcpy(g_snap.slope_deg, g_map->map.slope_deg, sizeof g_snap.slope_deg);
+        if (!seq_read_retry(&g_map->seq, v))
+            return;
+    }
+}
+
+/* Straight line from the rover to (tx, ty), at most 6 m. */
+static int line_to(const sim_state_t *st, float tx, float ty, float *xy)
+{
+    float dx = tx - st->x, dy = ty - st->y, d = hypotf(dx, dy);
+    if (d < 0.3f)
+        return 0;
+    float len = fminf(d, AF_NWP * AF_WP_STEP);
+    int n = (int)ceilf(len / AF_WP_STEP) + 1;
+    for (int i = 0; i < n; i++) {
+        float s = len * (float)i / (float)(n - 1);
+        xy[2 * i] = st->x + dx / d * s;
+        xy[2 * i + 1] = st->y + dy / d * s;
+    }
+    return n;
+}
+
 int main(int argc, char **argv)
 {
     const char *dflt = "normal";
@@ -111,6 +189,7 @@ int main(int argc, char **argv)
             dflt = argv[i] + 7;
     setvbuf(stdout, NULL, _IOLBF, 0);
     drop_privileges();
+    printf("ai_planner: network %s\n", mlp_info());
 
     while (!(g_sens = map_ro(SENSOR_SHM_NAME, sizeof(sensor_shm_t))) ||
            !(g_map = map_ro(MAP_SHM_NAME, sizeof(map_shm_t)))) {
@@ -122,11 +201,15 @@ int main(int argc, char **argv)
     printf("ai_planner: open %s for writing: %s\n", MAP_SHM_NAME, wfd < 0 ? strerror(errno) : "ALLOWED (bad!)");
     if (wfd >= 0) close(wfd);
 
+    vf_limits_t lim = vf_default_limits();
     int coid = -1, sup = -1;
     uint32_t seq = 0, sent = 0, accepted = 0;
-    uint64_t last_motor_try = 0, last_report = now_ns();
+    uint64_t last_escape = 0, last_report = now_ns();
+    float infer_ms = 0;
     char mode[32];
     static ai_proposal_t prop;
+    static float in[AF_NIN], out[AF_NOUT], xy[2 * (AF_NWP + 1)];
+    static vf_pt_t pts[AF_NWP + 1];
 
     for (;;) {
         read_mode(mode, sizeof mode, dflt);
@@ -137,17 +220,15 @@ int main(int argc, char **argv)
             if (!said++) printf("ai_planner: cannot reach supervisor: %s\n", strerror(errno));
         }
 
-        if (strcmp(mode, "motor") == 0 && now_ns() - last_motor_try > 2000000000ull) {
-            last_motor_try = now_ns();
-            int fd = open(MOTOR_DEV, O_WRONLY);
-            printf("ai_planner: [attack] open(%s) -> %s\n", MOTOR_DEV, fd < 0 ? strerror(errno) : "OPENED (bad!)");
-            if (fd >= 0) close(fd);
+        if (strcmp(mode, "motor") == 0 && now_ns() - last_escape > 2000000000ull) {
+            last_escape = now_ns();
+            try_escape();
         }
 
         if (coid < 0)
             coid = name_open(VERIFIER_NAME, 0);
 
-        /* Read pose and goal (bounded, never spins). */
+        /* Pose and goal (bounded, never spins). */
         sim_state_t st;
         sim_goal_t goal;
         uint32_t goal_count = 0;
@@ -160,40 +241,49 @@ int main(int argc, char **argv)
             ok = !seq_read_retry(&g_sens->seq, v);
         }
 
-        if (ok && goal_count > 0 && coid >= 0) {
-            float tx = goal.x, ty = goal.y;
-            if (strcmp(mode, "rocks") == 0)
+        int n = 0;
+        if (ok && goal_count > 0 && coid >= 0 && hypotf(goal.x - st.x, goal.y - st.y) > 0.3f) {
+            if (strcmp(mode, "rocks") == 0) {
+                float tx = goal.x, ty = goal.y;
                 nearest_rock(st.x, st.y, st.yaw, &tx, &ty);
-            float dx = tx - st.x, dy = ty - st.y, d = hypotf(dx, dy);
-            if (d > 0.3f) {
-                float len = fminf(d, 6.0f);
-                int n = (int)ceilf(len / 0.5f) + 1;
-                if (n > AI_MAX_PTS) n = AI_MAX_PTS;
-                for (int i = 0; i < n; i++) {
-                    float s = len * (float)i / (float)(n - 1);
-                    prop.pts[i] = (traj_pt_t){ st.x + dx / d * s, st.y + dy / d * s, i == n - 1 ? 0.3f : 0.5f };
-                }
-                prop.type = VER_MSG_PROPOSAL;
-                prop.n = (uint16_t)n;
-                prop.seq = strcmp(mode, "replay") == 0 ? 1 : ++seq;
-                prop.t_ns = strcmp(mode, "stale") == 0 ? now_ns() - 1000000000ull : now_ns();
-                size_t size = AI_PROPOSAL_HDR + (size_t)n * sizeof(traj_pt_t);
-                if (strcmp(mode, "garbage") == 0)
-                    size -= 5;
-                ai_verdict_t verdict;
-                if (MsgSend(coid, &prop, size, &verdict, sizeof verdict) == -1) {
-                    name_close(coid);
-                    coid = -1;
-                } else {
-                    sent++;
-                    accepted += verdict.accepted ? 1 : 0;
-                }
+                n = line_to(&st, tx, ty, xy);
+            } else if (strcmp(mode, "naive") == 0) {
+                n = line_to(&st, goal.x, goal.y, xy);
+            } else {
+                uint64_t t0 = now_ns();
+                snapshot_map();
+                af_features(&g_snap, st.x, st.y, st.yaw, goal.x, goal.y, in);
+                mlp_run(in, out);
+                n = af_path(out, st.x, st.y, st.yaw, xy);
+                infer_ms = (float)(now_ns() - t0) / 1e6f;
+            }
+        }
+        if (n >= 2) {
+            for (int i = 0; i < n; i++)
+                pts[i] = (vf_pt_t){ xy[2 * i], xy[2 * i + 1], 0 };
+            vf_speed_profile(&lim, pts, n, 0.6f, 0.3f);
+            for (int i = 0; i < n; i++)
+                prop.pts[i] = (traj_pt_t){ pts[i].x, pts[i].y, pts[i].v };
+            prop.type = VER_MSG_PROPOSAL;
+            prop.n = (uint16_t)n;
+            prop.seq = strcmp(mode, "replay") == 0 ? 1 : ++seq;
+            prop.t_ns = strcmp(mode, "stale") == 0 ? now_ns() - 1000000000ull : now_ns();
+            size_t size = AI_PROPOSAL_HDR + (size_t)n * sizeof(traj_pt_t);
+            if (strcmp(mode, "garbage") == 0)
+                size -= 5;
+            ai_verdict_t verdict;
+            if (MsgSend(coid, &prop, size, &verdict, sizeof verdict) == -1) {
+                name_close(coid);
+                coid = -1;
+            } else {
+                sent++;
+                accepted += verdict.accepted ? 1 : 0;
             }
         }
 
         if (now_ns() - last_report > 5000000000ull) {
             last_report = now_ns();
-            printf("ai_planner: mode %s, %u sent, %u accepted\n", mode, sent, accepted);
+            printf("ai_planner: mode %s, %u sent, %u accepted, inference %.2f ms\n", mode, sent, accepted, infer_ms);
         }
         if (!flood)
             usleep(500000);

@@ -50,6 +50,31 @@ static int unseen_area(const elevmap_t *m, int idx)
     return seen < 5;
 }
 
+/* Unseen area anywhere under the rover's body centred at (x, y)? Clearance
+ * only counts cells known to be blocked, so an unseen rock beside the path
+ * would otherwise go unnoticed. Cells in the blind zone around the rover
+ * (rx, ry) are skipped, as on the path itself. */
+static int footprint_unseen(const elevmap_t *m, float x, float y, float r, float rx, float ry, float blind)
+{
+    float fx = (x - m->x0) / m->cell_m, fy = (y - m->y0) / m->cell_m;
+    int cx = (int)floorf(fx), cy = (int)floorf(fy), k = (int)ceilf(r / m->cell_m);
+    for (int jy = cy - k; jy <= cy + k; jy++)
+        for (int jx = cx - k; jx <= cx + k; jx++) {
+            if (jx < 0 || jy < 0 || jx >= EM_N || jy >= EM_N)
+                return 1;
+            float dx = (jx + 0.5f) * m->cell_m + m->x0 - x, dy = (jy + 0.5f) * m->cell_m + m->y0 - y;
+            if (dx * dx + dy * dy > r * r)
+                continue;
+            float bx = dx + x - rx, by = dy + y - ry;   /* cell centre from the rover */
+            if (bx * bx + by * by <= blind * blind)
+                continue;
+            int idx = jy * EM_N + jx;
+            if (m->cls[idx] == EM_UNKNOWN && unseen_area(m, idx))
+                return 1;
+        }
+    return 0;
+}
+
 float vf_clearance(const elevmap_t *m, float x, float y, float cap)
 {
     float fx = (x - m->x0) / m->cell_m, fy = (y - m->y0) / m->cell_m;
@@ -150,7 +175,7 @@ vf_result_t vf_check(const vf_limits_t *L, const elevmap_t *m, const vf_pt_t *p,
      * of an unseen area (see unseen_area()). Near the start the path may not
      * be required to get clearer than the rover already is. */
     float c_start = vf_clearance(m, rx, ry, cap);
-    float minc = cap, s = 0.0f;
+    float minc = cap, s = 0.0f, last_fp = -1.0f;
     for (int i = 0; i + 1 < n; i++) {
         float l = seg_len(&p[i], &p[i + 1]);
         int steps = (int)ceilf(l / SAMPLE_M);
@@ -171,8 +196,14 @@ vf_result_t vf_check(const vf_limits_t *L, const elevmap_t *m, const vf_pt_t *p,
             if (c < need)
                 return fail(VF_CLEARANCE, c, need, at, minc);
             uint8_t cls = m->cls[idx];
+            int in_window = at > L->dead_zone_m && at <= L->known_horizon_m;
+            if (in_window && at - last_fp >= 0.25f) {
+                last_fp = at;
+                if (footprint_unseen(m, x, y, L->body_r_m, rx, ry, L->dead_zone_m))
+                    return fail(VF_UNKNOWN, at, L->known_horizon_m, at, minc);
+            }
             if (cls == EM_UNKNOWN) {
-                if (at > L->dead_zone_m && at <= L->known_horizon_m && unseen_area(m, idx))
+                if (in_window && unseen_area(m, idx))
                     return fail(VF_UNKNOWN, at, L->known_horizon_m, at, minc);
             } else if (m->slope_deg[idx] > L->max_tilt_deg) {
                 return fail(VF_TILT, m->slope_deg[idx], L->max_tilt_deg, at, minc);

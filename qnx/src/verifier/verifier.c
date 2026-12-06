@@ -364,6 +364,7 @@ static void *ai_thread(void *arg)
     static ai_proposal_t msg;
     static vf_pt_t traj[AI_MAX_PTS];
     uint32_t last_seq = 0;
+    pid_t ai_pid = 0;
     double tokens = AI_BURST;
     uint64_t last_refill = now_ns(), last_event = 0, flood_window = now_ns();
     uint32_t flood_count = 0;
@@ -387,6 +388,25 @@ static void *ai_thread(void *arg)
         if (msg.type != VER_MSG_PROPOSAL) {
             MsgError(rcvid, ENOSYS);
             continue;
+        }
+
+        /* Credential check: proposals come from the AI's identity only. */
+        struct _client_info ci;
+        if (ConnectClientInfo(info.scoid, &ci, 0) == -1 || ci.cred.euid != AI_UID) {
+            static pid_t warned;
+            if (warned != info.pid) {
+                warned = info.pid;
+                event(SIM_EVENT_ALARM, "proposal from pid %d uid %d refused: not the AI identity",
+                      info.pid, (int)ci.cred.euid);
+            }
+            MsgError(rcvid, EPERM);
+            continue;
+        }
+        /* A new AI process (restarted by the supervisor) starts its
+         * sequence numbers again. */
+        if (info.pid != ai_pid) {
+            ai_pid = info.pid;
+            last_seq = 0;
         }
 
         /* Z3: rate limit first, so a flood costs almost nothing. */
