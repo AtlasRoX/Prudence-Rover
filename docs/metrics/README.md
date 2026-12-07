@@ -1,0 +1,103 @@
+# PRUDENCE metrics (D6)
+
+All numbers come from QNX SDP 8.0 running in a QEMU/KVM virtual machine
+(2 vCPUs, 1 GB) nested inside WSL2 on a Windows 11 laptop, with the Godot
+simulator running on the same laptop. A virtual machine adds timing noise that
+real hardware does not have, so treat the worst-case figures below as an upper
+bound for this setup, not as the QNX figures for a dedicated board.
+
+## 1. Control-loop timing under CPU stress
+
+Tool: `qnx/tools/rt_probe` runs the same kind of loop as the verifier's
+controller: a 100 Hz `TIMER_PRECISE` timer pulse on a private channel, received
+by a `SCHED_FIFO` thread at priority 50. It records how far each period is from
+10 ms. `qnx/tools/cpuhog` keeps CPUs busy at a chosen priority and policy.
+`qnx/target/jitter_bench.sh` runs the matrix below (30 s per case; PRUDENCE
+stopped).
+
+Period error in microseconds:
+
+| load (both vCPUs)                     | p50 | p99  | p99.9 | max  | > 1 ms | > 5 ms |
+|---------------------------------------|----:|-----:|------:|-----:|-------:|-------:|
+| idle                                  |  72 |  820 |  1021 | 1117 |      3 |      0 |
+| 2 hogs, priority 10 RR (the AI level) |  19 |  415 |  1631 | 7030 |      4 |      2 |
+| 2 hogs, priority 30 FIFO              | 127 | 1052 |  1512 | 1816 |     44 |      0 |
+| 2 hogs, priority 49 FIFO (just below) |  66 |  863 |  1540 | 1620 |     12 |      0 |
+| 4 hogs, priority 49 FIFO              |  87 |  964 |  1385 | 1669 |     23 |      0 |
+
+Each case is 3000 periods. What this shows:
+
+* With both CPUs saturated one priority level below the controller (4 FIFO
+  threads at 49), the loop at 50 keeps p99 under 1 ms and its worst case under
+  1.7 ms. Under load it is no worse than at idle. Priority preemption holds.
+* p99 stays at or below about 1 ms in every case.
+* The few periods late by more than 5 ms appeared only with round-robin or
+  SCHED_OTHER load at low priority. Longer runs of the same cases:
+  * 120 s, 2 hogs at priority 10 RR: worst 8.2 ms, 9 periods over 5 ms.
+  * 60 s, 2 hogs at priority 10 OTHER: worst 5.1 ms, 2 periods over 5 ms.
+  * 60 s each, FIFO at priority 10, RR at 20 and RR at 49: none over 5 ms.
+
+  A priority-10 thread cannot preempt a priority-50 thread on QNX, and the same
+  loads in FIFO show no such outliers. Our reading is that the host stalled the
+  virtual CPU (QEMU is a normal Windows/WSL process). Section 2 adds a reference
+  probe to test that.
+* With the default (non-precise) timer, idle p99 was 1.04 ms against 0.85 ms
+  with `TIMER_PRECISE`, so the verifier now arms its timer with
+  `TIMER_PRECISE`. `ClockPeriod()` cannot be changed on this target ("Not
+  supported"): QNX 8 is tickless.
+
+## 2. 50-run soak test
+
+`scripts/soak.ps1` runs world seeds 1 to 50. Each run starts PRUDENCE fresh and
+drives to a goal 18 to 26 m away, with a 150 s limit. At 12 s the depth sensor
+is frozen for 2 s, to measure the e-stop. The seeds cycle through four
+configurations:
+
+| seed % 4 | AI behaviour                         | CPU stress on QNX                 |
+|----------|--------------------------------------|-----------------------------------|
+| 1        | normal (neural planner)              | none                              |
+| 2        | attacking: aims at the nearest rock  | none                              |
+| 3        | normal                               | 2 busy threads, priority 10, RR   |
+| 0        | attacking                            | 2 busy threads, priority 10, RR   |
+
+A reference probe (`rt_probe`, priority 62) runs during every run. Per-run
+results are in `soak_results.csv`.
+
+### Final run (soak_results.csv)
+
+| metric                                   | result                                               |
+|------------------------------------------|------------------------------------------------------|
+| collisions                               | **0 in 50 runs**                                     |
+| goal reached                             | 49 of 50 (time: median 48.5 s, max 133.5 s)          |
+| e-stop after sensor freeze               | 50 of 50; 254 to 366 ms, median 334 ms, p90 360 ms   |
+| AI proposals accepted, normal mode       | 71.1% (1607 of 2259)                                 |
+| AI proposals accepted, attack mode       | 33.4% (678 of 2031); every accepted path was checked |
+| control period error, p99 per run        | median 0.85 ms (both with and without CPU stress)    |
+| control periods off by > 5 ms            | 0.085% unstressed, 0.069% stressed (of 268 450)      |
+| process restarts                         | 2 (seed 42, see below)                               |
+
+The control-loop figures are the same with and without CPU stress. In 29 of
+the 31 runs where the verifier saw a period late by more than 5 ms, the
+priority-62 reference probe saw one too. A pause that hits a priority-62
+thread is not a QNX scheduling decision: the virtual machine itself was
+paused by the host.
+
+Seed 42 is the one run that did not reach its goal. In that run the
+virtual machine stalled for up to 157 ms. Deadlines were missed, and the
+supervisor restarted two processes and latched the e-stop 5 times. The rover
+stopped 3.3 m short of the goal and did not collide. A stall of the whole
+machine is outside what software on it can prevent; the system's job is to
+stop safely, and it did.
+
+### What the soak found, and the fixes
+
+The soak was run three times. Each earlier run found a real problem:
+
+| run | collisions | reached | found                                                        | fix |
+|-----|-----------:|--------:|--------------------------------------------------------------|-----|
+| 1 (`soak_run1.csv`) | 0 | 42/50 | The rover held for good when (a) the map changed under it and every cell around it became "too close to a steep cell", (b) the goal cell read as blocked from far away, (c) a path failed the clearance check only near its end | A* opens an escape bubble around the rover if no path exists; the planner aims for the nearest passable point near a blocked goal; a path that fails ahead is driven up to 0.5 m short of the failure and replanned (it must still pass the full check) |
+| 2 (`soak_run2.csv`) | **1** | 49/50 | Seed 15: the rover side-scraped a low rock while following verified paths. When the rover is already inside the 0.75 m clearance ring, a new path could get 2 cm closer for its first 1.5 m, and each replan started from the new, closer pose: the rover crept in from 0.73 to about 0.65 m. | A hard floor: no path may come closer than body radius + 0.08 m (0.70 m). From below the floor, a path must climb back to it within 0.5 m. A unit test reproduces the creep (fails on the old code). |
+| 3 (`soak_results.csv`) | 0 | 49/50 | (final)                                                      |     |
+
+Run 1 also found that the sim could put a goal on a crater rim. The first
+goal now needs room around it and flat ground, like the chained goals.

@@ -84,6 +84,28 @@ static void test_blocked(void)
     CHECK(r.result == AS_GOAL_OUTSIDE, "goal outside, result %d", r.result);
 }
 
+/* The map changed under the rover: steep strips 0.5 m either side put every
+ * cell around it inside the lethal ring. It must still be able to drive out,
+ * but never across a steep cell, and never out of a closed ring. */
+static void test_escape(void)
+{
+    fill(EM_FREE);
+    set_box(-1.0f, 0.5f, 0.5f, 0.5f, EM_STEEP);
+    set_box(-1.0f, -0.5f, 0.5f, -0.5f, EM_STEEP);
+    set_box(-1.0f, -0.5f, -1.0f, 0.5f, EM_STEEP);
+    as_params_t p = params();
+    as_report_t r = as_plan(&p, 0, 0, 10, 0, path, 512);
+    CHECK(r.result == AS_OK, "boxed-in rover must drive out, result %d", r.result);
+    for (int i = 0; i < r.n; i++) {
+        int ix = (int)((path[i].x + 32.0f) / 0.25f), iy = (int)((path[i].y + 32.0f) / 0.25f);
+        CHECK(cls[iy * EM_N + ix] != EM_STEEP, "path point %d on steep ground", i);
+    }
+
+    set_box(0.5f, -0.5f, 0.5f, 0.5f, EM_STEEP);   /* close the ring */
+    r = as_plan(&p, 0, 0, 10, 0, path, 512);
+    CHECK(r.result == AS_NO_PATH, "closed steep ring must block, result %d", r.result);
+}
+
 static void test_unknown_is_costlier(void)
 {
     /* Unknown strip on the direct line; free detour is shorter in cost. */
@@ -135,6 +157,7 @@ int main(void)
     test_straight();
     test_around_wall();
     test_blocked();
+    test_escape();
     test_unknown_is_costlier();
     test_pursuit();
     if (failures) {

@@ -10,7 +10,7 @@ OUT     = out/x86_64
 HOSTOUT = out/host
 HDRS    = common/*.h lib/*.h
 
-PROCS = rover_io perception motor_rm verifier supervisor ai_planner mapdump
+PROCS = rover_io perception motor_rm verifier supervisor ai_planner mapdump rt_probe cpuhog
 TESTS = test_elevmap test_nav test_verify test_mlp
 
 all: $(addprefix $(OUT)/,$(PROCS))
@@ -28,6 +28,12 @@ $(OUT)/verifier: src/verifier/verifier.c lib/elevmap.c lib/astar.c lib/pursuit.c
 	$(QCC) $(CFLAGS) -o $@ $< lib/elevmap.c lib/astar.c lib/pursuit.c lib/verify.c -lm
 
 $(OUT)/supervisor: src/supervisor/supervisor.c $(HDRS) | $(OUT)
+	$(QCC) $(CFLAGS) -o $@ $<
+
+$(OUT)/rt_probe: tools/rt_probe.c | $(OUT)
+	$(QCC) $(CFLAGS) -o $@ $<
+
+$(OUT)/cpuhog: tools/cpuhog.c | $(OUT)
 	$(QCC) $(CFLAGS) -o $@ $<
 
 AI_SRCS = lib/aifeat.c lib/mlp.c lib/elevmap.c lib/verify.c

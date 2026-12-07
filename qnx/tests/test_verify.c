@@ -63,6 +63,36 @@ static void test_clean_and_clearance(void)
     expect(line(10, 0.5f, 0.5f), VF_OK, "rock 1.0 m from the path");
 }
 
+/* Straight path from (x0, y0) along (dx, dy), 10 m, points every 0.5 m. */
+static vf_result_t ray(float x0, float y0, float dx, float dy)
+{
+    int n = 0;
+    for (float s = 0.0f; s <= 10.0f + 1e-3f; s += 0.5f)
+        p[n++] = (vf_pt_t){ x0 + s * dx, y0 + s * dy, 0.5f };
+    vf_limits_t L = vf_default_limits();
+    return vf_check(&L, &map, p, n, x0, y0);
+}
+
+/* The rover already sits inside the lethal ring of a rock. It may drive out,
+ * but no path may keep it there: replanning every cycle from a slightly
+ * closer pose would let it creep onto the rock (soak seed 15). */
+static void test_near_start_floor(void)
+{
+    world(EM_FREE);
+    set_box(-1.0f, 0.75f, 0.5f, 1.0f, EM_OBSTACLE, 0);  /* edge at y = 0.75, x <= 0.75 */
+
+    vf_result_t r = ray(0.0f, 0.10f, 1.0f, 0.0f);       /* 0.65 m, alongside */
+    CHECK(r.reason == VF_CLEARANCE, "below the floor, alongside: got %s", vf_reason_name(r.reason));
+    r = ray(0.0f, 0.10f, 0.0f, -1.0f);                   /* 0.65 m, straight away */
+    CHECK(r.reason == VF_OK, "below the floor, away: got %s (%.2f at %.1f m)",
+          vf_reason_name(r.reason), r.value, r.at_m);
+    r = ray(0.0f, 0.03f, 1.0f, 0.0f);                    /* 0.72 m, alongside */
+    CHECK(r.reason == VF_OK, "above the floor, alongside: got %s (%.2f at %.1f m)",
+          vf_reason_name(r.reason), r.value, r.at_m);
+    r = ray(0.0f, 0.03f, 0.6f, 0.8f);                    /* 0.72 m, towards it */
+    CHECK(r.reason == VF_CLEARANCE, "above the floor, towards it: got %s", vf_reason_name(r.reason));
+}
+
 static void test_unknown(void)
 {
     world(EM_FREE);
@@ -175,6 +205,7 @@ static void test_ttc(void)
 int main(void)
 {
     test_clean_and_clearance();
+    test_near_start_floor();
     test_unknown();
     test_tilt();
     test_shape_and_dynamics();

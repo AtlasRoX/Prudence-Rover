@@ -91,6 +91,7 @@ static traj_t g_astar, g_ai;
 static float g_astar_ms, g_verify_ms;
 static uint32_t g_ai_ok, g_ai_rej, g_ai_limited, g_ai_bad;
 static char g_last_reject[96] = "-";
+static char g_plan_why[96] = "-";   /* why the last A* plan is not usable, or "ok" */
 
 /* ---- helpers ----------------------------------------------------------- */
 
@@ -237,6 +238,30 @@ static int cut_path(vf_pt_t *p, int n, float keep_m)
 
 /* ---- planner thread: trusted A*, verified like everything else ---------- */
 
+static const char *const AS_NAMES[] = { "OK", "NO PATH", "START OUTSIDE", "GOAL OUTSIDE", "GOAL BLOCKED" };
+
+/* The goal cell reads as blocked. From far away that is often noise in the
+ * slope estimate, so head for the nearest passable point within
+ * GOAL_ALT_M of the goal instead: closer scans then settle it. Uses the cost
+ * map of the as_plan() call that just returned AS_GOAL_BLOCKED. */
+#define GOAL_ALT_M 2.5f
+static int goal_alternative(const as_params_t *p, float *gx, float *gy)
+{
+    for (float r = p->cell_m; r <= GOAL_ALT_M; r += p->cell_m) {
+        int steps = (int)(2.0f * (float)M_PI * r / p->cell_m) + 8;
+        for (int k = 0; k < steps; k++) {
+            float a = 2.0f * (float)M_PI * (float)k / (float)steps;
+            float x = *gx + r * cosf(a), y = *gy + r * sinf(a);
+            if (!as_is_lethal(p, x, y)) {
+                *gx = x;
+                *gy = y;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 static void *planner_thread(void *arg)
 {
     (void)arg;
@@ -269,6 +294,10 @@ static void *planner_thread(void *arg)
                 as_params_t p = { cls, x0, y0, cell, g_lim.lethal_r_m, 1.1f, 4.0f, 1.3f, 4 };
                 uint64_t t0 = now_ns();
                 as_report_t r = as_plan(&p, s.st.x, s.st.y, s.goal.x, s.goal.y, cells, VF_MAX_PTS);
+                float alt_x = s.goal.x, alt_y = s.goal.y;
+                int alt = r.result == AS_GOAL_BLOCKED && goal_alternative(&p, &alt_x, &alt_y);
+                if (alt)
+                    r = as_plan(&p, s.st.x, s.st.y, alt_x, alt_y, cells, VF_MAX_PTS);
                 float astar_ms = (float)(now_ns() - t0) / 1e6f;
 
                 /* Drop points that are too close together, then add speeds. */
@@ -288,6 +317,7 @@ static void *planner_thread(void *arg)
                 }
 
                 float look_x = s.goal.x, look_y = s.goal.y;
+                vf_result_t full = vr;   /* the check of the whole path */
                 if (vr.reason == VF_UNKNOWN) {
                     /* Look towards where the path ran into unseen ground. */
                     float acc = 0;
@@ -295,9 +325,14 @@ static void *planner_thread(void *arg)
                         acc += hypotf(traj[i + 1].x - traj[i].x, traj[i + 1].y - traj[i].y);
                         if (acc >= vr.at_m) { look_x = traj[i + 1].x; look_y = traj[i + 1].y; break; }
                     }
-                    /* Drive the part we can see, stop 0.5 m short of the
-                     * unseen ground and plan again with the new scans. The
-                     * shortened path must pass the full check on its own. */
+                }
+                if (vr.reason == VF_UNKNOWN || vr.reason == VF_CLEARANCE || vr.reason == VF_TILT) {
+                    /* The path fails somewhere ahead: unseen ground, or a
+                     * tight spot (A* keeps lethal_r_m from obstacles, the
+                     * check wants more), or a slope. Drive the part that
+                     * passes, stop 0.5 m short and plan again from there with
+                     * closer scans. The shortened path must pass the full
+                     * check on its own. */
                     float keep = vr.at_m - 0.5f;
                     int m2 = cut_path(traj, n, keep);
                     if (keep >= 1.0f && m2 >= 2) {
@@ -322,6 +357,22 @@ static void *planner_thread(void *arg)
                 g_astar.version++;
                 g_astar_ms = astar_ms;
                 if (vms > 0) g_verify_ms = vms;
+                if (r.result != AS_OK)
+                    snprintf(g_plan_why, sizeof g_plan_why, "A* %s", AS_NAMES[-r.result]);
+                else if (alt && n < 2)
+                    snprintf(g_plan_why, sizeof g_plan_why, "goal blocked: holding %.1f m short of it",
+                             hypotf(alt_x - s.goal.x, alt_y - s.goal.y));
+                else if (vr.reason == VF_OK && full.reason != VF_OK)
+                    snprintf(g_plan_why, sizeof g_plan_why, "partial: %s %.2f (limit %.2f) at %.1f m",
+                             vf_reason_name(full.reason), full.value, full.limit, full.at_m);
+                else if (vr.reason != VF_OK)
+                    snprintf(g_plan_why, sizeof g_plan_why, "%s %.2f (limit %.2f) at %.1f m",
+                             vf_reason_name(vr.reason), vr.value, vr.limit, vr.at_m);
+                else if (alt)
+                    snprintf(g_plan_why, sizeof g_plan_why, "goal blocked: heading %.1f m short of it",
+                             hypotf(alt_x - s.goal.x, alt_y - s.goal.y));
+                else
+                    snprintf(g_plan_why, sizeof g_plan_why, "ok");
                 pthread_mutex_unlock(&g_lock);
             }
         }
@@ -514,6 +565,7 @@ static int g_sup_coid = -1;
 
 static uint64_t g_last_tick;
 static uint32_t g_hist[HIST_BUCKETS + 1], g_hist_n, g_jit_max, g_jit_win;  /* g_jit_win: max since the last status */
+static uint32_t g_over1ms, g_over5ms;   /* periods late (or early) by more than 1 ms / 5 ms */
 
 static void record_period(uint64_t t)
 {
@@ -522,6 +574,8 @@ static void record_period(uint64_t t)
         uint32_t us = (uint32_t)(llabs(d) / 1000);
         if (us > g_jit_max) g_jit_max = us;
         if (us > g_jit_win) g_jit_win = us;
+        if (us > 1000) g_over1ms++;
+        if (us > 5000) g_over5ms++;
         uint32_t b = us / HIST_BUCKET_US;
         g_hist[b > HIST_BUCKETS ? HIST_BUCKETS : b]++;
         g_hist_n++;
@@ -705,14 +759,16 @@ static void send_overlay(void)
         send_path(SIM_PATH_EXECUTED, 0, NULL, 0);
         send_path(SIM_PATH_FALLBACK, 0, NULL, 0);
     }
-    char st[400];
+    char st[512];
     pthread_mutex_lock(&g_lock);
     int k = snprintf(st, sizeof st,
-        "nav=%s;source=%s;ai_ok=%u;ai_rejected=%u;ai_rate_limited=%u;last_reject=%s;"
-        "astar_ms=%.1f;verify_ms=%.2f;ttc_stops=%u;ctl_jitter_us=p99 %u / max %u;ctl_jit_win_us=%u",
-        NAV_NAMES[g_nav], SRC_NAMES[g_nav == NAV_DRIVING ? g_src : SRC_NONE],
+        "nav=%s;source=%s;plan=%s;ai_ok=%u;ai_rejected=%u;ai_rate_limited=%u;last_reject=%s;"
+        "astar_ms=%.1f;verify_ms=%.2f;ttc_stops=%u;ctl_jitter_us=p99 %u / max %u;ctl_jit_win_us=%u;"
+        "ctl_periods=%u;ctl_over1ms=%u;ctl_over5ms=%u",
+        NAV_NAMES[g_nav], SRC_NAMES[g_nav == NAV_DRIVING ? g_src : SRC_NONE], g_plan_why,
         g_ai_ok, g_ai_rej, g_ai_limited, g_last_reject,
-        g_astar_ms, g_verify_ms, g_ttc_stops, jitter_p99(), g_jit_max, g_jit_win);
+        g_astar_ms, g_verify_ms, g_ttc_stops, jitter_p99(), g_jit_max, g_jit_win,
+        g_hist_n, g_over1ms, g_over5ms);
     g_jit_win = 0;
     pthread_mutex_unlock(&g_lock);
     to_sim(SIM_STATUS, st, (uint32_t)k);
@@ -755,7 +811,7 @@ int main(int argc, char **argv)
     timer_t tid;
     struct itimerspec its = { { 0, CTL_PERIOD_NS }, { 0, CTL_PERIOD_NS } };
     if (chid == -1 || timer_create(CLOCK_MONOTONIC, &ev, &tid) == -1 ||
-        timer_settime(tid, 0, &its, NULL) == -1) {
+        timer_settime(tid, TIMER_PRECISE, &its, NULL) == -1) {
         perror("verifier: timer");
         return 1;
     }

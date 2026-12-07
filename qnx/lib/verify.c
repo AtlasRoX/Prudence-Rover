@@ -4,6 +4,8 @@
 
 #define SAMPLE_M 0.1f
 #define RAD2DEG  57.29577951308232f
+#define NEAR_FLOOR_MARGIN_M 0.08f /* hard floor: body_r_m + this, even near the start */
+#define NEAR_ESCAPE_M       0.5f  /* from below the floor, get back to it within this */
 
 static const char *NAMES[VF_REASON_COUNT] = {
     "OK", "MALFORMED", "START FAR", "SEGMENT LONG", "TOO LONG", "OUTSIDE MAP",
@@ -191,8 +193,21 @@ vf_result_t vf_check(const vf_limits_t *L, const elevmap_t *m, const vf_pt_t *p,
             if (c < minc)
                 minc = c;
             float need = L->lethal_r_m;
-            if (at <= 1.5f && c_start - 0.02f < need)
-                need = c_start - 0.02f;
+            if (at <= 1.5f && c_start - 0.02f < need) {
+                /* The rover is already inside the lethal ring (tracking
+                 * error, or the map moved the obstacle closer). The path may
+                 * start that close, but must not let the rover creep closer
+                 * replan after replan: never below a hard floor, and from
+                 * below the floor it must get back to the floor within
+                 * NEAR_ESCAPE_M. */
+                float floor_m = L->body_r_m + NEAR_FLOOR_MARGIN_M;
+                if (c_start - 0.02f >= floor_m)
+                    need = c_start - 0.02f;
+                else if (at <= NEAR_ESCAPE_M)
+                    need = fminf(c_start, floor_m) - 0.01f;
+                else
+                    need = floor_m;
+            }
             if (c < need)
                 return fail(VF_CLEARANCE, c, need, at, minc);
             uint8_t cls = m->cls[idx];

@@ -122,21 +122,36 @@ static float octile(int a, int b)
     return (float)(mx - mn) + 1.41421356f * (float)mn;
 }
 
-as_report_t as_plan(const as_params_t *p, float sx, float sy, float gx, float gy,
-                    as_pt_t *out, int max_out)
+/* The rover is where it is. When the map changes under it (a slope seen as
+ * steeper from a new angle), the cells around it can fall inside the lethal
+ * ring of an obstacle or steep cell, and it is boxed in. To let it drive out,
+ * cells within the lethal radius of the start that are lethal only because of
+ * inflation become passable at a high cost. Obstacle and steep cells stay
+ * blocked, and the verifier still checks the whole path. Used only when the
+ * normal search finds nothing. Returns 1 if any cell was opened. */
+static int escape_bubble(const as_params_t *p, int start)
 {
-    as_report_t rep = { AS_NO_PATH, 0, 0.0f, 0 };
-    int start = cell_of(p, sx, sy), goal = cell_of(p, gx, gy);
-    if (start < 0) { rep.result = AS_START_OUTSIDE; return rep; }
-    if (goal < 0)  { rep.result = AS_GOAL_OUTSIDE; return rep; }
+    int sx0 = start % N, sy0 = start / N, opened = 0;
+    int r = (int)ceilf(p->lethal_r_m / p->cell_m) + 1;
+    for (int dy = -r; dy <= r; dy++) {
+        for (int dx = -r; dx <= r; dx++) {
+            int xx = sx0 + dx, yy = sy0 + dy;
+            if (xx < 0 || yy < 0 || xx >= N || yy >= N || dx * dx + dy * dy > r * r)
+                continue;
+            int i = yy * N + xx;
+            uint8_t c = p->cls[i];
+            if (s_cost[i] < 0 && c != EM_OBSTACLE && c != EM_STEEP) {
+                s_cost[i] = 2.0f * p->margin_cost * (c == EM_UNKNOWN ? p->unknown_cost : 1.0f);
+                opened = 1;
+            }
+        }
+    }
+    return opened;
+}
 
-    build_costs(p);
-    if (s_cost[goal] < 0) { rep.result = AS_GOAL_BLOCKED; return rep; }
-    /* The rover is where it is: let it leave its own cell even if that cell
-     * became lethal; its neighbours still have to be passable. */
-    if (s_cost[start] < 0)
-        s_cost[start] = p->margin_cost;
-
+/* Plain A* over s_cost. 1 if the goal was reached. */
+static int search(int start, int goal, as_report_t *rep)
+{
     memset(s_state, 0, sizeof s_state);
     s_hn = 0;
     s_g[start] = 0.0f;
@@ -150,7 +165,7 @@ as_report_t as_plan(const as_params_t *p, float sx, float sy, float gx, float gy
     while (s_hn > 0) {
         int32_t cur = heap_pop();
         s_state[cur] = 2;
-        rep.expanded++;
+        rep->expanded++;
         if (cur == goal)
             break;
         int cx = cur % N, cy = cur / N;
@@ -179,7 +194,24 @@ as_report_t as_plan(const as_params_t *p, float sx, float sy, float gx, float gy
             }
         }
     }
-    if (s_state[goal] != 2)
+    return s_state[goal] == 2;
+}
+
+as_report_t as_plan(const as_params_t *p, float sx, float sy, float gx, float gy,
+                    as_pt_t *out, int max_out)
+{
+    as_report_t rep = { AS_NO_PATH, 0, 0.0f, 0 };
+    int start = cell_of(p, sx, sy), goal = cell_of(p, gx, gy);
+    if (start < 0) { rep.result = AS_START_OUTSIDE; return rep; }
+    if (goal < 0)  { rep.result = AS_GOAL_OUTSIDE; return rep; }
+
+    build_costs(p);
+    if (s_cost[goal] < 0) { rep.result = AS_GOAL_BLOCKED; return rep; }
+    /* Let the rover leave its own cell even if that cell became lethal. */
+    if (s_cost[start] < 0)
+        s_cost[start] = p->margin_cost;
+
+    if (!search(start, goal, &rep) && !(escape_bubble(p, start) && search(start, goal, &rep)))
         return rep;
 
     /* Walk back from the goal, then emit start, every stride-th cell, goal. */

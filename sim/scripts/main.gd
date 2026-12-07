@@ -41,6 +41,8 @@ var freeze_for := 3.0
 var log_stdout := false
 var chain_goals := false
 var scenario := ""
+var quit_on_goal := false     # soak runs: print RESULT and quit at the first goal
+var start_ai_mode := ""       # soak runs: AI mode to request once the link is up
 
 # Demo timeline: [seconds, action, argument]. Actions: caption, mode (AI
 # attack mode), kill (the AI process), freeze (sensor, seconds), graph.
@@ -101,6 +103,9 @@ var _scene_i := 0
 var _estop_latency_ms := -1
 var _chain_at_ms := 0
 var _goals_reached := 0
+var _goal_time := -1.0        # seconds to the first goal
+var _jit_win_max := 0         # worst ctl_jit_win_us after the first 5 s
+var _quit_at_ms := 0
 
 
 func _ready() -> void:
@@ -160,6 +165,8 @@ func _parse_args() -> void:
             "scenario":
                 scenario = kv[1]
                 chain_goals = true
+            "quit-on-goal": quit_on_goal = kv[1] != "0"
+            "ai-mode": start_ai_mode = kv[1]
 
 
 func _build_environment() -> void:
@@ -219,12 +226,15 @@ func _restart_run() -> void:
 func _pick_goal(s: int) -> void:
     var rng := RandomNumberGenerator.new()
     rng.seed = s * 977 + 5
-    for i in 200:
+    # A goal a rover could stop at: room around it and no crater rim under
+    # it. The first 200 tries insist on that; the rest only avoid rocks.
+    for i in 400:
         var ang := rng.randf_range(-PI, PI)
         var dist := rng.randf_range(18.0, 26.0)
         var gx := cos(ang) * dist
         var gy := sin(ang) * dist
-        if rocks.clearance(gx, -gy, 0.6) > 0.8:
+        var roomy: bool = rocks.clearance(gx, -gy, 0.6) > 1.2 and _flat_around(gx, gy, 3.0)
+        if roomy or (i >= 200 and rocks.clearance(gx, -gy, 0.6) > 0.8):
             _set_goal(gx, gy)
             return
     _set_goal(20.0, 0.0)
@@ -246,6 +256,8 @@ func _on_connection(up: bool) -> void:
     if up:
         hud.log_event(0, "link up %s:%d" % [host, port])
         _send_hello()
+        if start_ai_mode != "":
+            _set_ai_mode(start_ai_mode)
     else:
         hud.log_event(2, "link down")
         _last_cmd_ms = -100000
@@ -281,6 +293,8 @@ func _on_message(type: int, payload: PackedByteArray) -> void:
             _status.merge(st, true)
             if st.has("ctl_jit_win_us"):
                 hud.push_jitter(float(st["ctl_jit_win_us"]))
+                if _elapsed() > 5.0:
+                    _jit_win_max = maxi(_jit_win_max, int(st["ctl_jit_win_us"]))
         Proto.MAP:
             var t := Proto.parse_map(payload)
             if t.is_empty():
@@ -373,6 +387,10 @@ func _physics_process(dt: float) -> void:
     if at_goal and not _goal_reported:
         _goal_reported = true
         _goals_reached += 1
+        if _goal_time < 0.0:
+            _goal_time = _elapsed()
+        if quit_on_goal and _quit_at_ms == 0:
+            _quit_at_ms = Time.get_ticks_msec() + 1500   # one more status round
         hud.log_event(0, "goal reached")
         if log_stdout:
             print("[%.1f] GOAL %d reached, collisions %d" % [_elapsed(), _goals_reached, _collisions])
@@ -422,10 +440,10 @@ func _process(delta: float) -> void:
         _log_t += delta
         if _log_t >= 1.0:
             _log_t = 0.0
-            print("[%.1f] pose=(%.2f, %.2f) v=%.2f %s nav=%s src=%s supervisor=%s motor=%s collisions=%d" % [
+            print("[%.1f] pose=(%.2f, %.2f) v=%.2f %s nav=%s src=%s plan=%s supervisor=%s motor=%s collisions=%d" % [
                 elapsed, rover.x, rover.y, rover.v,
                 "WATCHDOG" if _watchdog else ("ESTOP" if _cmd_estop else "run"),
-                _status.get("nav", "-"), _status.get("source", "-"),
+                _status.get("nav", "-"), _status.get("source", "-"), _status.get("plan", "-"),
                 _status.get("supervisor", "-"), _status.get("motor", "-"), _collisions])
     if screenshot != "" and elapsed >= shot_after:
         var path := screenshot
@@ -433,11 +451,27 @@ func _process(delta: float) -> void:
         await RenderingServer.frame_post_draw
         get_viewport().get_texture().get_image().save_png(path)
         print("screenshot saved: ", path)
-    if quit_after > 0.0 and elapsed >= quit_after:
+    var goal_quit := _quit_at_ms > 0 and Time.get_ticks_msec() >= _quit_at_ms
+    if goal_quit or (quit_after > 0.0 and elapsed >= quit_after):
         print("quit: link=%s rx=%d tx=%d scans=%d collisions=%d pose=(%.2f, %.2f) goal=(%.1f, %.1f)" % [
             link.connected, link.rx_msgs, link.tx_msgs, _scan_count, _collisions,
             rover.x, rover.y, goal.x, goal.y])
+        _print_result()
         get_tree().quit()
+
+
+# One machine-readable line per run, for scripts/soak.ps1.
+func _print_result() -> void:
+    var dist := Vector2(rover.x, rover.y).distance_to(goal)
+    print("RESULT seed=%d mode=%s reached=%d goal_s=%.1f elapsed_s=%.1f dist_left=%.2f collisions=%d estop_ms=%d estops=%s ai_ok=%s ai_rejected=%s ai_rate_limited=%s ttc_stops=%s ctl_jitter=%s ctl_win_max_us=%d ctl_periods=%s ctl_over1ms=%s ctl_over5ms=%s" % [
+        world_seed, start_ai_mode if start_ai_mode != "" else "normal",
+        1 if _goal_time >= 0.0 else 0, _goal_time, _elapsed(), dist, _collisions,
+        _estop_latency_ms, str(_status.get("estops", "-")).get_slice(" ", 0),
+        _status.get("ai_ok", "-"), _status.get("ai_rejected", "-"),
+        _status.get("ai_rate_limited", "-"), _status.get("ttc_stops", "-"),
+        str(_status.get("ctl_jitter_us", "-")).replace(" ", ""), _jit_win_max,
+        _status.get("ctl_periods", "-"), _status.get("ctl_over1ms", "-"),
+        _status.get("ctl_over5ms", "-")])
 
 
 func _elapsed() -> float:
