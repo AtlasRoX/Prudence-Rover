@@ -22,6 +22,8 @@
 #                                           battery charge (fraction of capacity),
 #                                           panel output vs clean (scenario defaults)
 #   --hud=full                              HUD detail: full (default), compact, clean (video)
+#   --map=0 --points=0                      start with the QNX map / scan points hidden (G, P)
+#   --sun-elev=30 --sun-az=-35              sun position for the lighting, degrees (video shots)
 #   --rover-model=primitive                 draw the built-in rover, not the NASA model
 #   --timelapse=1                           sol clock and energy run N times faster
 #                                           while parked (> 2 s); driving is real time
@@ -77,6 +79,8 @@ var arg_battery := NAN
 var arg_dust := NAN
 var arg_timelapse := 0
 var arg_hud := ""              # clean, compact or full (default)
+var arg_sun_elev := 30.0       # sun height above the horizon, degrees
+var arg_sun_az := -35.0        # sun direction (light yaw), degrees
 
 # Demo timeline: [seconds, action, argument]. Actions: caption, mode (AI
 # attack mode), kill (the AI process), freeze (sensor, seconds), graph.
@@ -176,6 +180,8 @@ func _ready() -> void:
     overlay = OverlayScript.new()
     overlay.terrain = terrain
     add_child(overlay)
+    overlay.set_map_visible(map_visible)
+    overlay.set_points_visible(points_visible)
     rover = RoverScript.new()
     rover.terrain = terrain
     rover.rocks = rocks
@@ -243,6 +249,10 @@ func _parse_args() -> void:
             "dust": arg_dust = float(kv[1])
             "timelapse": arg_timelapse = int(kv[1])
             "hud": arg_hud = kv[1]
+            "sun-elev": arg_sun_elev = clampf(float(kv[1]), 3.0, 89.0)
+            "sun-az": arg_sun_az = float(kv[1])
+            "map": map_visible = kv[1] != "0"
+            "points": points_visible = kv[1] != "0"
 
 
 # Far and high views: wider lines and thinner dust haze, so the routes stay
@@ -330,9 +340,12 @@ func _build_environment() -> void:
 
     var sun := DirectionalLight3D.new()
     # Mid-afternoon sun, low enough for long soft shadows on ripples and ledges.
-    sun.rotation = Vector3(deg_to_rad(-30.0), deg_to_rad(-35.0), 0.0)
-    sun.light_color = Color(1.0, 0.94, 0.86)
-    sun.light_energy = 0.95
+    # --sun-elev / --sun-az move it (a low sun for video shots); the light is
+    # warmer the lower it is. Rendering only: the power model has its own sun.
+    sun.rotation = Vector3(deg_to_rad(-arg_sun_elev), deg_to_rad(arg_sun_az), 0.0)
+    var low := clampf((30.0 - arg_sun_elev) / 22.0, 0.0, 1.0)
+    sun.light_color = Color(1.0, 0.94, 0.86).lerp(Color(1.0, 0.80, 0.58), low)
+    sun.light_energy = lerpf(0.95, 1.15, low)
     sun.shadow_enabled = true
     sun.shadow_blur = 1.5
     sun.directional_shadow_max_distance = 45.0
@@ -878,6 +891,12 @@ func _flat_around(x: float, y: float, r: float) -> bool:
 
 # The verifier's latest decision, big and short-lived, from its events.
 func _show_verdict(text: String) -> void:
+    # Parked (holding or charging): the AI keeps proposing and QNX keeps
+    # rejecting, but the banner already says why the rover is not moving.
+    # The event log still lists every rejection.
+    var parked: bool = _status.get("nav", "") in ["NO SAFE PATH", "LOW POWER"]
+    if text.begins_with("AI path REJECTED") and parked:
+        return
     if text.begins_with("AI path REJECTED") or text.begins_with("AI message REJECTED"):
         # "AI path REJECTED: CLEARANCE 0.67 (limit 0.75) at 4.3 m -> fallback"
         var parts := text.replace(" -> fallback", "").split(": ", true, 1)
@@ -926,6 +945,12 @@ func _s(key: String) -> String:
     return str(_status.get(key, "-"))
 
 
+# A value QNX sends as -1 when it has none (no route yet): show "-".
+func _s_opt(key: String) -> String:
+    var v: String = _s(key)
+    return "-" if v.begins_with("-") else v
+
+
 # Right panel: everything here is reported by the QNX processes.
 func _dashboard() -> String:
     if _status.is_empty():
@@ -951,10 +976,10 @@ func _dashboard() -> String:
         "MOBILITY     QNX estimate          sim truth",
         "  slip       %-6s max %-6s    %4.2f  max %4.2f" % [_s("slip"), _s("slip_max"), rover.slip, rover.max_slip],
         "  terrain    %-20s  %s  conf %s" % [_s("terrain"), rover.ground, "%.2f" % _conf_avg if _conf_avg >= 0.0 else "-"],
-        "  speed cap  %s m/s   route risk %s   keep-outs %s" % [_s("speed_cap"), _s("risk"), _s("keepouts")],
+        "  speed cap  %s m/s   route risk %s   keep-outs %s" % [_s_opt("speed_cap"), _s_opt("risk"), _s("keepouts")],
         "  routes     %s" % _s("routes"),
         "  why        %s" % _s("route_why"),
-        "  sinkage    %s m     %.2f m   wheel wear %.1f   %s" % [_s("sink_est"), rover.sinkage, rover.wheel_wear,
+        "  sinkage    %s m     %.2f m   wheel wear %.1f   %s" % ["%.3f" % maxf(0.0, float(_s("sink_est"))) if _status.has("sink_est") else "-", rover.sinkage, rover.wheel_wear,
             "EMBEDDED" if rover.embedded else ("HIGH-CENTRED" if rover.belly else "free")],
         "",
         "AI PLANNER  untrusted, uid 1000, no abilities",

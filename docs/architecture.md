@@ -119,7 +119,9 @@ score = Wh x (1 + risk) x wear factor + 0.04 Wh/m x length
 factor grows with sharp gravel when the wheels are already worn. The distance
 term breaks near-ties toward the shorter route. The planner switches away from
 the current route only if a new one scores at least 7% better, so the rover
-does not flip between routes.
+does not flip between routes. A new route that starts behind the rover (more
+than 90° off its heading) must score 25% better: taking it means turning on
+the spot and driving back over ground just crossed.
 
 ## 5. What happens when something fails
 

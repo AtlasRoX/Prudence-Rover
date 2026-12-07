@@ -330,11 +330,19 @@ static int cut_path(vf_pt_t *p, int n, float keep_m)
  * The route being driven is a fifth candidate ("current", from where the
  * rover is now). A new route replaces it only if it scores ROUTE_SWITCH
  * better: two routes that are nearly as good must not take turns every
- * plan, or the rover weaves between them and drives further than either. */
+ * plan, or the rover weaves between them and drives further than either.
+ * A new route that starts behind the rover (more than ROUTE_BACK_RAD off its
+ * heading) must score ROUTE_SWITCH_BACK better: taking it means a turn on the
+ * spot and driving back over ground just crossed, and the planner sees the
+ * map change as the rover moves, so such a gain is often gone a few metres
+ * later. Without this the rover turned round mid-route in the demo and
+ * looked like it was circling. */
 #define N_ROUTES 4                /* planned each cycle                      */
 #define N_CAND   (N_ROUTES + 1)   /* and the current route                   */
 #define R_CURRENT N_ROUTES
 #define ROUTE_SWITCH  0.93f       /* a new route must score 7 % better      */
+#define ROUTE_SWITCH_BACK 0.75f   /* 25 % better if it turns the rover round */
+#define ROUTE_BACK_RAD 1.5708f    /* "behind": over 90 degrees off heading  */
 #define ROUTE_STAY_M  1.0f        /* rover within this of the current route */
 #define ROUTE_DRIVE_M 30.0f   /* drive and verify this much of a route (max_len_m is 40) */
 static const char *const ROUTE_NAMES[N_CAND] = { "efficient", "alternative A", "alternative B", "shortest", "current" };
@@ -602,6 +610,17 @@ static int same_route(const route_t *a, const route_t *b)
     return fabsf(a->len - b->len) < 0.5f && fabsf(a->risk - b->risk) < 0.02f;
 }
 
+/* Heading of a route's first metre and a half, or NAN if it is shorter. */
+static float route_heading(const route_t *rt)
+{
+    for (int i = 1; i < rt->n; i++) {
+        float dx = rt->pts[i].x - rt->pts[0].x, dy = rt->pts[i].y - rt->pts[0].y;
+        if (hypotf(dx, dy) >= 1.5f)
+            return atan2f(dy, dx);
+    }
+    return NAN;
+}
+
 /* Append a polyline to an overlay list, NaN-separated. */
 static void alt_add(vf_pt_t *dst, int *dn, const route_t *rt)
 {
@@ -774,11 +793,18 @@ static void *planner_thread(void *arg)
                     }
                 }
                 /* Stay on the current route unless the best new one is
-                 * clearly better. */
+                 * clearly better; much better if it turns the rover round. */
                 const route_t *cr = &g_rt[R_CURRENT];
-                if (nr == N_CAND && cr->vr.reason == VF_OK &&
-                    (best < 0 || g_rt[best].score > ROUTE_SWITCH * cr->score))
-                    best = R_CURRENT;
+                if (nr == N_CAND && cr->vr.reason == VF_OK) {
+                    float need = ROUTE_SWITCH;
+                    if (best >= 0) {
+                        float h = route_heading(&g_rt[best]);
+                        if (!isnan(h) && fabsf(remainderf(h - s.st.yaw, 2.0f * (float)M_PI)) > ROUTE_BACK_RAD)
+                            need = ROUTE_SWITCH_BACK;
+                    }
+                    if (best < 0 || g_rt[best].score > need * cr->score)
+                        best = R_CURRENT;
+                }
                 if (best >= 0 && best != R_CURRENT) {
                     memcpy(g_cur, g_full[best], sizeof(vf_pt_t) * (size_t)g_full_n[best]);
                     g_cur_n = g_full_n[best];
