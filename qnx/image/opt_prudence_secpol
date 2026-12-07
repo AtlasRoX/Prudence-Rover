@@ -1,0 +1,72 @@
+#!/bin/bash
+# mkqnximage option: --prudence-secpol=[no|yes]
+#
+# With --secpol=open the system learns its policy (secpolgenerate) and every
+# type is unrestricted: a process may do anything, and secpolgenerate writes
+# down what it did. That is how qnx/image/prudence.secpol was learned. It must
+# never apply to PRUDENCE itself: an unrestricted AI is root-capable whatever
+# its own code locks (the policy overrides procmgr_ability()).
+#
+# yes: mark every PRUDENCE type "restricted" in secpolgenerate's config, so
+# the kernel holds PRUDENCE to exactly the rules of the base policy (--policy,
+# built by scripts/vm_build.sh from system.secpol + prudence.secpol) while the
+# rest of the development system keeps learning. With --secpol=secure every
+# type is restricted anyway.
+#
+# Runs after opt_secpol (local option scripts come after the standard ones)
+# and edits the config it wrote.
+
+. ${TOOL_DIR}/functions
+
+TYPES="prudence_supervisor_t prudence_rover_io_t prudence_perception_t prudence_motor_t prudence_verifier_t prudence_ai_t"
+
+function brief()
+{
+    echo "--prudence-secpol=[no|yes]"
+}
+
+function help()
+{
+    brief
+    cat <<EOF
+    If yes (with --secpol=open), PRUDENCE's security types are restricted to
+    the base policy while other types stay unrestricted.
+
+    The default is no.
+EOF
+}
+
+function validate()
+{
+    if [ "$OPT_PRUDENCE_SECPOL" = yes ] && [ "$OPT_SECPOL" = no ]; then
+        echo "--prudence-secpol=yes needs --secpol=open or --secpol=secure"
+        exit 1
+    fi
+    exit 0
+}
+
+function configure()
+{
+    f=output/option_files/data_files.opt_secpol
+    if [ "$OPT_PRUDENCE_SECPOL" = yes ] && [ -f $f ] && ! grep -q prudence_ $f; then
+        lines="# PRUDENCE: held to the base policy (opt_prudence_secpol)"
+        for t in $TYPES; do
+            lines="$lines\\ntype $t restricted"
+        done
+        sed -i "s/^type console_t unrestricted$/&\\n$lines/" $f
+    fi
+    exit 0
+}
+
+case "$1" in
+    brief)
+        brief;;
+    help)
+        help;;
+    validate)
+        validate;;
+    configure)
+        configure;;
+    default)
+        echo no;;
+esac

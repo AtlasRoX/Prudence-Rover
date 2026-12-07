@@ -1,0 +1,69 @@
+#!/bin/bash
+# mkqnximage option: --prudence-bin=[no|<dir>]
+#
+# Puts the PRUDENCE binaries from <dir> (relative to the VM directory) in the
+# system partition at /system/prudence/bin. With --qtd=yes that partition is a
+# signed, read-only QNX Trusted Disk, and with --pathtrust=yes it is the only
+# place besides the IFS a process without the untrusted_exec ability may run
+# programs from: the rover runs only binaries that were signed into the image.
+#
+# scripts/vm_build.sh copies this file to <vm dir>/local/opt_scripts/ and the
+# binaries to <vm dir>/local/prudence/.
+
+. ${TOOL_DIR}/functions
+
+function brief()
+{
+    echo "--prudence-bin=[no|<dir>]"
+}
+
+function help()
+{
+    brief
+    cat <<EOF
+    If set to a directory (relative to the VM directory), every file in it is
+    put in the system partition at /system/prudence/bin.
+
+    The default is no.
+EOF
+}
+
+function validate()
+{
+    if [ "$OPT_PRUDENCE_BIN" != no ] && [ ! -d "$OPT_PRUDENCE_BIN" ]; then
+        echo "--prudence-bin: no directory $OPT_PRUDENCE_BIN"
+        exit 1
+    fi
+    exit 0
+}
+
+function configure()
+{
+    rm -f output/option_files/*.opt_prudence_bin
+    if [ "$OPT_PRUDENCE_BIN" != no ]; then
+        {
+            echo "#############################################"
+            echo "### PRUDENCE (opt_prudence_bin)"
+            echo "#############################################"
+            echo "[uid=0 gid=0 dperms=755 type=dir] prudence"
+            echo "[uid=0 gid=0 dperms=755 type=dir] prudence/bin"
+            for f in "$OPT_PRUDENCE_BIN"/*; do
+                echo "[uid=0 gid=0 perms=755] prudence/bin/${f##*/}=$f"
+            done
+        } >output/option_files/system_files.opt_prudence_bin
+    fi
+    exit 0
+}
+
+case "$1" in
+    brief)
+        brief;;
+    help)
+        help;;
+    validate)
+        validate;;
+    configure)
+        configure;;
+    default)
+        echo no;;
+esac

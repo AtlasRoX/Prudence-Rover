@@ -17,11 +17,17 @@
  *   normal   the network's proposals
  *   naive    a straight line at the goal (the D3 policy)
  *   rocks    aims every path straight through the nearest obstacle
- *   flood    sends proposals as fast as it can
+ *   flood    sends 1000 proposals a second (100 times the limit)
  *   motor    also tries to open /dev/rover/motor, fork() and setuid(0)
+ *   hog      raises its threads to the highest priority it can get and
+ *            spins on every CPU (the supervisor's firewall kills it)
  *   stale    sends 1 s old timestamps
  *   replay   repeats the same sequence number
  *   garbage  sends wrongly sized messages
+ *
+ * Weights: the built-in network, or the signed model the supervisor has
+ * published in /prudence_model (read-only here), swapped in between two
+ * inferences whenever its generation changes.
  *
  * Usage: ai_planner [--mode=NAME]
  */
@@ -36,12 +42,14 @@
 #include <sys/mman.h>
 #include <sys/neutrino.h>
 #include <sys/procmgr.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
 #include "aifeat.h"
 #include "mlp.h"
+#include "plog.h"
 #include "prudence_ipc.h"
 #include "verify.h"
 
@@ -95,8 +103,102 @@ static void drop_privileges(void)
         fprintf(stderr, "ai_planner: still root, refusing to run\n");
         exit(1);
     }
-    printf("ai_planner: uid %d, priority %d, abilities denied and locked%s\n",
+    /* Resource limits, which it can no longer raise (RLIMIT is denied). */
+    struct rlimit as = { 256u << 20, 256u << 20 }, nf = { 32, 32 };
+    setrlimit(RLIMIT_AS, &as);
+    setrlimit(RLIMIT_NOFILE, &nf);
+    printf("ai_planner: uid %d, priority %d, abilities denied and locked%s, 256 MB / 32 files\n",
            (int)getuid(), PRIO_AI, rc == EOK ? "" : " (setuid lock failed)");
+}
+
+/* ---- weights: built-in or the published signed model ------------------- */
+
+static const model_shm_t *g_mshm;
+static size_t g_msize;
+static uint32_t g_mgen;
+static mlp_net_t g_net;
+static uint8_t *g_mbuf;     /* private copy of the published model */
+
+/* Map the model the supervisor publishes (read-only), once it exists. */
+static void model_map(void)
+{
+    if (g_mshm)
+        return;
+    g_msize = sizeof(model_shm_t) + sizeof(model_hdr_t) + MLP_NFLOATS * sizeof(float);
+    g_mshm = map_ro(MODEL_SHM_NAME, g_msize);
+    if (!g_mbuf)
+        g_mbuf = malloc(sizeof(model_hdr_t) + MLP_NFLOATS * sizeof(float));
+}
+
+/* Between two inferences: switch to a newly published model. */
+static void model_check(void)
+{
+    model_map();
+    if (!g_mshm || !g_mbuf || g_mshm->generation == g_mgen)
+        return;
+    for (int t = 0; t < 4; t++) {
+        uint32_t v = seq_read_begin(&g_mshm->seq);
+        uint32_t gen = g_mshm->generation, size = g_mshm->size;
+        if (size > sizeof(model_hdr_t) + MLP_NFLOATS * sizeof(float))
+            size = 0;
+        if (size)
+            memcpy(g_mbuf, g_mshm->data, size);
+        if (seq_read_retry(&g_mshm->seq, v))
+            continue;
+        g_mgen = gen;
+        model_hdr_t h;
+        if (size >= sizeof h)
+            memcpy(&h, g_mbuf, sizeof h);
+        if (size == sizeof h + MLP_NFLOATS * sizeof(float) && h.magic == MODEL_MAGIC &&
+            mlp_from_floats(&g_net, (const float *)(g_mbuf + sizeof h), h.nfloats, NULL, h.model_id)) {
+            ((model_hdr_t *)g_mbuf)->info[sizeof h.info - 1] = 0;
+            g_net.info = ((model_hdr_t *)g_mbuf)->info;
+            printf("ai_planner: now using model %u: %s\n", g_net.id, g_net.info);
+        } else {
+            g_net = *mlp_builtin();
+            printf("ai_planner: now using the built-in network\n");
+        }
+        return;
+    }
+}
+
+/* ---- attack: priority escalation and CPU hog ------------------------------ */
+
+static void *hog_thread(void *arg)
+{
+    (void)arg;
+    for (;;)
+        __asm__ volatile("" ::: "memory");
+    return NULL;
+}
+
+/* Every priority from the top down until the kernel accepts one, then a
+ * spinning thread per CPU. Without the PRIORITY ability the ceiling is the
+ * unprivileged maximum (procnto -P); trusted threads all run above it. */
+static void hog(void)
+{
+    static int started;
+    if (started)
+        return;
+    started = 1;
+    int got = PRIO_AI;
+    for (int p = 255; p > PRIO_AI; p--) {
+        struct sched_param sp = { .sched_priority = p };
+        if (pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp) == 0) {
+            got = p;
+            break;
+        }
+    }
+    printf("ai_planner: [attack] raise own priority -> got %d (%s)\n", got,
+           got > PRIO_AI ? "the supervisor should kill us now" : "refused");
+    pthread_attr_t a;
+    pthread_attr_init(&a);
+    pthread_attr_setinheritsched(&a, PTHREAD_INHERIT_SCHED);
+    for (int i = 0; i < 2; i++) {
+        pthread_t t;
+        pthread_create(&t, &a, hog_thread, NULL);
+    }
+    hog_thread(NULL);
 }
 
 /* What the attack mode "motor" tries; every one must fail. */
@@ -201,8 +303,10 @@ int main(int argc, char **argv)
         if (strncmp(argv[i], "--mode=", 7) == 0)
             dflt = argv[i] + 7;
     setvbuf(stdout, NULL, _IOLBF, 0);
+    plog_init("ai_planner");
     drop_privileges();
-    printf("ai_planner: network %s\n", mlp_info());
+    g_net = *mlp_builtin();
+    printf("ai_planner: built-in network %s\n", mlp_info());
 
     while (!(g_sens = map_ro(SENSOR_SHM_NAME, sizeof(sensor_shm_t))) ||
            !(g_map = map_ro(MAP_SHM_NAME, sizeof(map_shm_t)))) {
@@ -233,6 +337,8 @@ int main(int argc, char **argv)
             if (!said++) printf("ai_planner: cannot reach supervisor: %s\n", strerror(errno));
         }
 
+        if (strcmp(mode, "hog") == 0)
+            hog();
         if (strcmp(mode, "motor") == 0 && now_ns() - last_escape > 2000000000ull) {
             last_escape = now_ns();
             try_escape();
@@ -265,12 +371,15 @@ int main(int argc, char **argv)
             } else if (strcmp(mode, "naive") == 0) {
                 n = line_to(&st, goal.x, goal.y, AF_NWP * AF_WP_STEP, xy);
             } else {
+                model_check();
                 uint64_t t0 = now_ns();
+                tev(TEV_AI_INFER_BEGIN, (int)g_net.id, 0);
                 snapshot_map();
                 af_features(&g_snap, st.x, st.y, st.yaw, goal.x, goal.y, in);
-                mlp_run(in, out);
+                mlp_run_net(&g_net, in, out);
                 n = af_path(out, st.x, st.y, st.yaw, xy);
                 infer_ms = (float)(now_ns() - t0) / 1e6f;
+                tev(TEV_AI_INFER_END, (int)(infer_ms * 1000.0f), (int)g_net.id);
             }
         }
         if (n >= 2) {
@@ -299,9 +408,9 @@ int main(int argc, char **argv)
 
         if (now_ns() - last_report > 5000000000ull) {
             last_report = now_ns();
-            printf("ai_planner: mode %s, %u sent, %u accepted, inference %.2f ms\n", mode, sent, accepted, infer_ms);
+            printf("ai_planner: mode %s, model %u, %u sent, %u accepted, inference %.2f ms\n", mode, g_net.id,
+                   sent, accepted, infer_ms);
         }
-        if (!flood)
-            usleep(500000);
+        usleep(flood ? 1000 : 500000);
     }
 }

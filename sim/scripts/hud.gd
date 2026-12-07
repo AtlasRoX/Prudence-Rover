@@ -79,7 +79,7 @@ func _ready() -> void:
         "",
         "click: set goal   right-drag: orbit   wheel: zoom   C: top view",
         "R: new world   T: restart run   P: point cloud   G: QNX map   H: hide help",
-        "AI      1 normal  2 rocks  3 flood  4 escape  5 garbage  6 stale  7 replay  8 naive",
+        "AI      1 normal  2 rocks  3 flood  4 escape  5 garbage  6 stale  7 replay  8 naive  9 hog",
         "faults  K: kill AI   F: freeze sensor   L: drop link 3 s   J: jitter graph",
         "dev     M: manual drive (WASD, bypasses QNX)",
     ])

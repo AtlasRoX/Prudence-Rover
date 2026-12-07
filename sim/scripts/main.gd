@@ -495,6 +495,7 @@ func _unhandled_input(event: InputEvent) -> void:
             KEY_6: _set_ai_mode("stale")
             KEY_7: _set_ai_mode("replay")
             KEY_8: _set_ai_mode("naive")
+            KEY_9: _hog_attack()
             KEY_K: _kill_ai()
             KEY_J: hud.toggle_graph()
             KEY_F:
@@ -721,6 +722,13 @@ func _set_ai_mode(mode: String) -> void:
     hud.log_event(1 if mode != "normal" else 0, "demo: AI mode -> %s" % mode)
     if log_stdout:
         print("[%.1f] DEMO ai_mode=%s" % [_elapsed(), mode])
+
+
+# The AI raises itself to the highest priority it can get and spins on every
+# CPU. Back to normal after a second, so the restarted AI does not repeat it.
+func _hog_attack() -> void:
+    _set_ai_mode("hog")
+    get_tree().create_timer(1.0).timeout.connect(func(): _set_ai_mode("normal"))
 
 
 func _kill_ai() -> void:

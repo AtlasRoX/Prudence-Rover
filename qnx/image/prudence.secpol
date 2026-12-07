@@ -1,0 +1,107 @@
+# PRUDENCE security policy (QNX secpol), merged with the system policy
+# (system.secpol) by scripts/secpol_merge.py into the image's base policy.
+#
+# Learned with secpolgenerate (scripts/vm_secpol_harvest.sh) on a full demo
+# run, then cut down by hand. Each process gets exactly what it used, and
+# /data/var/secpol/config marks every PRUDENCE type "restricted": the kernel
+# refuses anything else, whatever the process asks for and whatever uid it has.
+#
+# The key line is the AI's: it may only map memory, write its log and talk to
+# the verifier and the supervisor. No spawn, no fork, no setuid, no priority
+# above the unprivileged range, no channel to the motors, the network or any
+# other process. Before, the AI's own code denied itself these abilities;
+# now the policy does, before the AI runs a single instruction.
+
+type prudence_supervisor_t;
+type prudence_rover_io_t;
+type prudence_perception_t;
+type prudence_motor_t;
+type prudence_verifier_t;
+type prudence_ai_t;
+
+# prudence_start.sh: on -T prudence_supervisor_t supervisor ...
+# The supervisor spawns each child with secpol_posix_spawnattr_settypeid(name).
+derive_type prudence_supervisor_t rover_io   prudence_rover_io_t;
+derive_type prudence_supervisor_t perception prudence_perception_t;
+derive_type prudence_supervisor_t motor_rm   prudence_motor_t;
+derive_type prudence_supervisor_t verifier   prudence_verifier_t;
+derive_type prudence_supervisor_t ai_planner prudence_ai_t;
+
+# ---- supervisor: starts and watches everything ------------------------------
+allow_attach prudence_supervisor_t {
+    /dev/name/local/prudence/supervisor
+};
+allow prudence_supervisor_t self:ability {
+    spawn
+    signal:9                    # SIGKILL: hung processes, the AI's firewall
+    spawn_setuid:1000           # the AI starts as uid 1000 ...
+    spawn_setgid:1000
+    settypeid:prudence_rover_io_t,prudence_perception_t,prudence_motor_t,prudence_verifier_t,prudence_ai_t
+    xprocess_query:1000         # ... and only uid 1000 may be inspected:
+    xprocess_mem_read:1000      #     the priority firewall reads its threads
+    prot_exec
+    priority:0-72
+    map_fixed
+    public_channel
+    channel_connect:slogger_t,prudence_rover_io_t,prudence_motor_t
+};
+
+# ---- rover_io: the sim link (TCP), /dev/rover/status --------------------------
+allow_attach prudence_rover_io_t {
+    /dev/name/local/prudence/rover_io
+    /dev/rover/status
+};
+allow prudence_rover_io_t self:ability {
+    pathspace
+    prot_exec
+    priority:0-72
+    map_fixed
+    public_channel
+    channel_connect:slogger_t,io_sock_t,prudence_supervisor_t,prudence_perception_t
+    network/jailroot
+};
+
+# ---- perception: scans -> elevation map ---------------------------------------
+allow_attach prudence_perception_t {
+    /dev/name/local/prudence/perception
+};
+allow prudence_perception_t self:ability {
+    prot_exec
+    priority:0-72
+    map_fixed
+    public_channel
+    channel_connect:slogger_t,prudence_supervisor_t,prudence_rover_io_t
+};
+
+# ---- motor_rm: /dev/rover/motor, the only way to the wheels -------------------
+allow_attach prudence_motor_t {
+    /dev/rover/motor
+};
+allow prudence_motor_t self:ability {
+    pathspace
+    prot_exec
+    priority:0-72
+    map_fixed
+    public_channel
+    channel_connect:slogger_t,prudence_supervisor_t,prudence_rover_io_t
+};
+
+# ---- verifier: control loop, planner, judge of the AI -------------------------
+allow_attach prudence_verifier_t {
+    /dev/name/local/prudence/verifier
+};
+allow prudence_verifier_t self:ability {
+    prot_exec
+    priority:0-72
+    map_fixed
+    public_channel
+    channel_connect:slogger_t,prudence_supervisor_t,prudence_rover_io_t,prudence_motor_t
+};
+
+# ---- ai_planner: untrusted ----------------------------------------------------
+allow prudence_ai_t self:ability {
+    nonroot
+    prot_exec
+    map_fixed
+    channel_connect:slogger_t,prudence_supervisor_t,prudence_verifier_t
+};

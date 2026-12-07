@@ -32,6 +32,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "plog.h"
 #include "prudence_ipc.h"
 
 #define TICK_NS        10000000L   /* 10 ms watchdog tick */
@@ -88,6 +89,7 @@ static void event(int level, const char *text)
     memcpy(buf + 1, text, n);
     to_sim(SIM_EVENT, buf, (uint32_t)n + 1);
     printf("motor_rm: %s\n", text);
+    plog(level == SIM_EVENT_ALARM ? SLOG2_ERROR : level == SIM_EVENT_WARN ? SLOG2_WARNING : SLOG2_INFO, text);
 }
 
 static void send_cmd(float v, float w, int estop)
@@ -180,6 +182,7 @@ static int motor_write(resmgr_context_t *ctp, io_write_t *msg, RESMGR_OCB_T *ocb
     s_v = c.v;
     s_w = c.omega;
     s_cmds++;
+    tev(TEV_MOTOR_CMD, (int)c.seq, s_latched);
     if (s_deadman) {
         s_deadman = 0;
         event(SIM_EVENT_INFO, "motor commands flowing, dead-man armed");
@@ -254,6 +257,7 @@ int main(int argc, char **argv)
         else { fprintf(stderr, "usage: motor_rm [-P priority]\n"); return 2; }
     }
     setvbuf(stdout, NULL, _IOLBF, 0);
+    plog_init("motor_rm");
     struct sched_param sp = { .sched_priority = prio };
     int rc = pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
     if (rc != 0)

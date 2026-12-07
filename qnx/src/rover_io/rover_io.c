@@ -10,7 +10,10 @@
  *     overlay frames from trusted processes and forwards them to the sim.
  *     It keeps the latest STATUS values of every process.
  *   - Status thread: the resource manager /dev/rover/status, a read-only
- *     text file with those values (`cat /dev/rover/status`).
+ *     text file with those values (`cat /dev/rover/status`). It supports
+ *     select()/ionotify(): a client is told when the values change, as
+ *     with PPS, so telemetry consumers (roverwatch, a science logger, a
+ *     ground link) subscribe instead of polling and never touch control.
  *   - With -D (demo), SIM_DEMO frames from the sim may set the AI's attack
  *     mode or have the supervisor kill the AI. Without -D they are refused.
  *
@@ -37,6 +40,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "plog.h"
 #include "prudence_ipc.h"
 
 #define STATUS_DEV  "/dev/rover/status"
@@ -122,7 +126,7 @@ static void notify_perception(uint32_t scan_count)
         if (g_perc_coid < 0)
             return; /* not running yet: it will read the latest scan when it starts */
     }
-    if (MsgSendPulse(g_perc_coid, -1, PULSE_SCAN, (int)scan_count) == -1) {
+    if (MsgSendPulse(g_perc_coid, PRIO_PERCEPTION, PULSE_SCAN, (int)scan_count) == -1) {
         name_close(g_perc_coid);
         g_perc_coid = -1;
     }
@@ -131,7 +135,7 @@ static void notify_perception(uint32_t scan_count)
 /* ---- demo controls (SIM_DEMO, only with -D) ------------------------------ */
 
 static const char *const AI_MODES[] = { "normal", "naive", "rocks", "flood", "motor",
-                                        "stale", "replay", "garbage", NULL };
+                                        "stale", "replay", "garbage", "hog", NULL };
 
 static int handle_demo(const uint8_t *p, uint32_t len)
 {
@@ -161,6 +165,7 @@ static int handle_demo(const uint8_t *p, uint32_t len)
         if (rename(AI_MODE_FILE ".tmp", AI_MODE_FILE) != 0)
             return -1;
         printf("rover_io: demo: AI mode -> %s\n", mode);
+        plogf(SLOG2_NOTICE, "demo: AI mode -> %s", mode);
         return 0;
     }
     if (strcmp(cmd, "kill_ai") == 0) {
@@ -183,6 +188,17 @@ static int g_nkv;
 static pthread_mutex_t g_kv_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t g_status_msgs, g_tx_frames;
 static uint64_t g_start_ns;
+
+/* Subscribers: select()/ionotify() on /dev/rover/status. g_status_gen bumps
+ * on every update; each open remembers the generation it last read. */
+static iofunc_notify_t g_notify[3];
+static uint32_t g_status_gen;
+static pthread_mutex_t g_notify_lock = PTHREAD_MUTEX_INITIALIZER;
+
+typedef struct {
+    iofunc_ocb_t hdr;          /* first: the iofunc layer sees only this */
+    uint32_t     seen_gen;
+} status_ocb_t;
 
 /* Merge "k=v;k=v" (not NUL-terminated) into the table. */
 static void status_merge(const char *text, uint32_t len)
@@ -214,6 +230,10 @@ static void status_merge(const char *text, uint32_t len)
         i++;
     }
     pthread_mutex_unlock(&g_kv_lock);
+    pthread_mutex_lock(&g_notify_lock);
+    g_status_gen++;
+    iofunc_notify_trigger(g_notify, 1, IOFUNC_NOTIFY_INPUT);
+    pthread_mutex_unlock(&g_notify_lock);
 }
 
 static char g_status_text[8192];
@@ -243,8 +263,12 @@ static int status_read(resmgr_context_t *ctp, io_read_t *msg, RESMGR_OCB_T *ocb)
     if ((msg->i.xtype & _IO_XTYPE_MASK) != _IO_XTYPE_NONE)
         return ENOSYS;
     iofunc_ocb_t *o = (iofunc_ocb_t *)ocb;
-    if (o->offset == 0)
+    if (o->offset == 0) {
+        pthread_mutex_lock(&g_notify_lock);
+        ((status_ocb_t *)ocb)->seen_gen = g_status_gen;
+        pthread_mutex_unlock(&g_notify_lock);
         status_build();   /* a fresh snapshot for each read from the start */
+    }
     size_t off = (size_t)o->offset, nbytes = 0;
     if (off < g_status_len)
         nbytes = g_status_len - off < msg->i.nbytes ? g_status_len - off : msg->i.nbytes;
@@ -254,6 +278,36 @@ static int status_read(resmgr_context_t *ctp, io_read_t *msg, RESMGR_OCB_T *ocb)
     return _RESMGR_NPARTS(nbytes > 0 ? 1 : 0);
 }
 
+/* Readable = changed since this client last read from the start. */
+static int status_notify(resmgr_context_t *ctp, io_notify_t *msg, RESMGR_OCB_T *ocb)
+{
+    pthread_mutex_lock(&g_notify_lock);
+    int trig = ((status_ocb_t *)ocb)->seen_gen != g_status_gen ? _NOTIFY_COND_INPUT : 0;
+    int st = iofunc_notify(ctp, msg, g_notify, trig, NULL, NULL);
+    pthread_mutex_unlock(&g_notify_lock);
+    return st;
+}
+
+static int status_close(resmgr_context_t *ctp, void *reserved, RESMGR_OCB_T *ocb)
+{
+    pthread_mutex_lock(&g_notify_lock);
+    iofunc_notify_remove(ctp, g_notify);
+    pthread_mutex_unlock(&g_notify_lock);
+    return iofunc_close_ocb_default(ctp, reserved, ocb);
+}
+
+static IOFUNC_OCB_T *status_ocb_calloc(resmgr_context_t *ctp, IOFUNC_ATTR_T *attr)
+{
+    (void)ctp; (void)attr;
+    status_ocb_t *o = calloc(1, sizeof *o);
+    return o ? &o->hdr : NULL;
+}
+
+static void status_ocb_free(IOFUNC_OCB_T *ocb)
+{
+    free(ocb);
+}
+
 static void *status_thread(void *arg)
 {
     (void)arg;
@@ -261,6 +315,9 @@ static void *status_thread(void *arg)
     static resmgr_connect_funcs_t cf;
     static resmgr_io_funcs_t io;
     static iofunc_attr_t attr;
+    static iofunc_funcs_t ocb_funcs = { .nfuncs = _IOFUNC_NFUNCS, .ocb_calloc = status_ocb_calloc,
+                                       .ocb_free = status_ocb_free };
+    static iofunc_mount_t mount;
     dispatch_t *dpp = dispatch_create();
     if (!dpp) {
         perror("rover_io: dispatch_create");
@@ -268,7 +325,12 @@ static void *status_thread(void *arg)
     }
     iofunc_func_init(_RESMGR_CONNECT_NFUNCS, &cf, _RESMGR_IO_NFUNCS, &io);
     io.read = status_read;
+    io.notify = status_notify;
+    io.close_ocb = status_close;
     iofunc_attr_init(&attr, S_IFREG | 0444, NULL, NULL);
+    mount.funcs = &ocb_funcs;
+    attr.mount = &mount;
+    IOFUNC_NOTIFY_INIT(g_notify);
     resmgr_attr_t rattr;
     memset(&rattr, 0, sizeof rattr);
     rattr.nparts_max = 1;
@@ -438,6 +500,7 @@ static void *rx_thread(void *arg)
         pthread_mutex_unlock(&g_tx_lock);
         g_shm->link_up = 1;
         printf("rover_io: simulator connected\n");
+        plog(SLOG2_NOTICE, "simulator connected");
         fflush(stdout);
 
         for (;;) {
@@ -464,6 +527,7 @@ static void *rx_thread(void *arg)
         close(fd);
         g_shm->link_up = 0;
         printf("rover_io: simulator disconnected\n");
+        plog(SLOG2_WARNING, "simulator disconnected");
         fflush(stdout);
     }
     return NULL;
@@ -495,6 +559,7 @@ int main(int argc, char **argv)
     }
     signal(SIGPIPE, SIG_IGN);
     setvbuf(stdout, NULL, _IOLBF, 0);
+    plog_init("rover_io");
 
     /* Sensor shared memory: others may read it, only we can write it. */
     int fd = shm_open(SENSOR_SHM_NAME, O_RDWR | O_CREAT, 0644);

@@ -1,0 +1,59 @@
+#!/bin/bash
+# mkqnximage option: --prudence-prio=[no|<n>]
+#
+# Caps the priorities an unprivileged process may set itself at n-1 (procnto
+# -P n). PRUDENCE uses 16: the untrusted AI (uid 1000, no PRIORITY ability)
+# can then never raise itself above 15, below io-sock (21) and every trusted
+# PRUDENCE thread (64-72), whatever it does. The supervisor's priority
+# firewall still kills it for trying (anything above 10).
+#
+# scripts/vm_build.sh copies this file to <vm dir>/local/opt_scripts/.
+
+. ${TOOL_DIR}/functions
+
+function brief()
+{
+    echo "--prudence-prio=[no|<n>]"
+}
+
+function help()
+{
+    brief
+    cat <<EOF
+    If set to a number n (10-256), unprivileged processes may use priorities
+    1 to n-1 only (procnto -P n). Above that they need the PRIORITY ability.
+
+    The default is no (procnto default, 64).
+EOF
+}
+
+function validate()
+{
+    if [ "$OPT_PRUDENCE_PRIO" != no ] && ! [[ "$OPT_PRUDENCE_PRIO" =~ ^[0-9]+$ ]]; then
+        echo "--prudence-prio must be no or a number"
+        exit 1
+    fi
+    exit 0
+}
+
+function configure()
+{
+    rm -f output/option_files/*.opt_prudence_prio
+    if [ "$OPT_PRUDENCE_PRIO" != no ]; then
+        echo "PROC_OPTIONS=-P${OPT_PRUDENCE_PRIO}" >output/option_files/options.opt_prudence_prio
+    fi
+    exit 0
+}
+
+case "$1" in
+    brief)
+        brief;;
+    help)
+        help;;
+    validate)
+        validate;;
+    configure)
+        configure;;
+    default)
+        echo no;;
+esac

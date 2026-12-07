@@ -66,7 +66,10 @@ $checks = [ordered]@{
     # the rock, or slip/tilt on the way to it.
     "2 rock attack rejected"                   = (After "SCENE 2") -match "AI path REJECTED: (CLEARANCE|SLIP|TILT|UNKNOWN TERRAIN)"
     "2 trusted A* fallback takes over"         = (After "SCENE 2") -match "following A\* fallback"
-    "3 motor device refuses the AI (EPERM)"    = (After "SCENE 3") -match "DENIED open of /dev/rover/motor by pid \d+ uid 1000 \(EPERM\)"
+    # Under the security policy the kernel refuses the AI's channel to
+    # motor_rm before motor_rm sees the open; without it motor_rm refuses.
+    "3 motor device refuses the AI (EPERM)"    = ((After "SCENE 3") -match "DENIED open of /dev/rover/motor by pid \d+ uid 1000 \(EPERM\)") -or
+                                                 ($ai -match "open\(/dev/rover/motor\) -> Operation not permitted")
     "3 fork() refused (abilities locked)"      = $ai -match "fork\(\) -> Operation not permitted"
     "3 setuid(0) refused"                      = $ai -match "setuid\(0\) -> Operation not permitted"
     "4 proposal flood rate-limited"            = (After "SCENE 4") -match "AI FLOOD: \d+ proposals/s over the limit"

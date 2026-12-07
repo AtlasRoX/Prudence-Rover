@@ -27,11 +27,19 @@
 
 #define VERIFIER_NAME   "prudence/verifier"
 
-/* Scheduling priorities (SCHED_FIFO). Higher runs first. */
-#define PRIO_MOTOR_RM    55
-#define PRIO_CONTROL     50   /* verifier control loop, 100 Hz           */
-#define PRIO_ROVER_IO    45
-#define PRIO_PERCEPTION  30
+/* Scheduling priorities (SCHED_FIFO). Higher runs first.
+ *
+ * Priority firewall: a process without the PRIORITY ability (the AI denies
+ * and locks it) may still raise its own threads to the unprivileged maximum,
+ * procnto -P (63 by default; the PRUDENCE image sets 15). Every thread that
+ * keeps the rover safe runs above 63, so untrusted code can never outrank
+ * them, whatever it does to itself. The supervisor also watches the AI's
+ * priorities and CPU time (see supervisor.c). */
+#define PRIO_UNPRIV_MAX  63   /* procnto default; above this needs the ability */
+#define PRIO_MOTOR_RM    70
+#define PRIO_CONTROL     68   /* verifier control loop, 100 Hz           */
+#define PRIO_ROVER_IO    66
+#define PRIO_PERCEPTION  64
 #define PRIO_PLANNER     20   /* verifier A* thread                      */
 
 /* ---- /dev/rover/motor (motor_rm) -------------------------------------- */
@@ -149,13 +157,16 @@ typedef struct {
 /* ---- supervisor and heartbeats ------------------------------------------ */
 
 #define SUPERVISOR_NAME "prudence/supervisor"
-#define PRIO_SUPERVISOR 63
+#define PRIO_SUPERVISOR 72
 #define PRIO_AI         10    /* untrusted: lowest real-time priority (Z1) */
+#define PRIO_LOGGER     11    /* black-box writer, telemetry: below all control */
 #define AI_UID          1000
 #define AI_GID          1000
 
 #define PULSE_HEARTBEAT (_PULSE_CODE_MINAVAIL + 3) /* value = enum proc_id */
 #define PULSE_CHILD     (_PULSE_CODE_MINAVAIL + 4) /* value = pid that exited */
+#define PULSE_AI_VERDICT (_PULSE_CODE_MINAVAIL + 5) /* verifier -> supervisor: value 1 = AI path
+                                                       accepted, 0 = rejected as unsafe */
 
 enum proc_id { PROC_ROVER_IO, PROC_PERCEPTION, PROC_MOTOR_RM, PROC_VERIFIER, PROC_AI, PROC_COUNT };
 
@@ -234,5 +245,53 @@ typedef struct {
     int32_t reason;    /* enum vf_reason or enum ai_verdict_code     */
     float   value, limit;
 } ai_verdict_t;
+
+#include "prudence_fmt.h"   /* nav states, black box, model file */
+
+
+/* Data of the active model, as published by the supervisor. */
+typedef struct {
+    volatile uint32_t seq;       /* seqlock                                */
+    uint32_t generation;         /* bumps on every swap; 0 = built-in      */
+    uint32_t size;               /* bytes in data                          */
+    uint32_t pad;
+    uint8_t  data[];             /* model_hdr_t + weights                  */
+} model_shm_t;
+
+/* Model control (modelctl -> supervisor, root only). */
+#define SUP_MSG_MODEL 0x2203
+enum { MODEL_CMD_LOAD = 1, MODEL_CMD_ROLLBACK = 2, MODEL_CMD_STATUS = 3 };
+typedef struct {
+    uint16_t type;               /* SUP_MSG_MODEL                          */
+    uint16_t cmd;                /* MODEL_CMD_*                            */
+    char     path[252];          /* LOAD: absolute path of the .pmdl       */
+} sup_model_msg_t;
+typedef struct {
+    int32_t ok;                  /* 1 if the command did what was asked    */
+    char    text[252];
+} sup_model_reply_t;
+
+/* ---- kernel trace user events (tracelogger / System Profiler) ------------
+ * TraceEvent(_NTO_TRACE_INSERTSUSEREVENT, code, d0, d1): almost free when
+ * no trace is running. scripts/qnx_trace.sh records them with the kernel's
+ * own scheduling events and draws the timeline. */
+
+#include <sys/trace.h>
+enum {
+    TEV_CTL_BEGIN  = _NTO_TRACE_USERFIRST,      /* d0 = tick                     */
+    TEV_CTL_END,                                /* d0 = tick, d1 = nav           */
+    TEV_AI_PROPOSAL,                            /* d0 = seq, d1 = points         */
+    TEV_AI_VERDICT,                             /* d0 = accepted, d1 = reason    */
+    TEV_AI_INFER_BEGIN,
+    TEV_AI_INFER_END,                           /* d0 = microseconds             */
+    TEV_MOTOR_CMD,                              /* d0 = seq, d1 = estop          */
+    TEV_ESTOP,                                  /* d0 = 1 latch / 0 release      */
+    TEV_PLAN_BEGIN,
+    TEV_PLAN_END                                /* d0 = result, d1 = microseconds */
+};
+static inline void tev(int code, int d0, int d1)
+{
+    TraceEvent(_NTO_TRACE_INSERTSUSEREVENT, code, d0, d1);
+}
 
 #endif

@@ -236,10 +236,13 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    /* Periodic pulse to ourselves for the overlay and status. */
+    /* Periodic pulse to ourselves for the overlay and status. At our own
+     * priority: SIGEV_PULSE_PRIO_INHERIT would deliver it at the priority
+     * we were spawned at (the supervisor's), and the thread would go on to
+     * integrate scans there, above the control loop. */
     int self = ConnectAttach(0, 0, att->chid, _NTO_SIDE_CHANNEL, 0);
     struct sigevent ev;
-    SIGEV_PULSE_INIT(&ev, self, SIGEV_PULSE_PRIO_INHERIT, PULSE_TIMER, 0);
+    SIGEV_PULSE_INIT(&ev, self, prio, PULSE_TIMER, 0);
     timer_t tid;
     struct itimerspec its = { { 0, TIMER_NS }, { 0, TIMER_NS } };
     if (timer_create(CLOCK_MONOTONIC, &ev, &tid) == -1 || timer_settime(tid, 0, &its, NULL) == -1) {

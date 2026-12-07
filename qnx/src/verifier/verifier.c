@@ -2,7 +2,7 @@
  * verifier: the trusted core. Only verified trajectories reach the motors.
  *
  * Threads, highest priority first:
- *   control  (50) 100 Hz timer on a private channel. Picks the trajectory to
+ *   control  (68) 100 Hz timer on a private channel. Picks the trajectory to
  *                 follow, runs the stop gates and the time-to-collision
  *                 monitor, and writes /dev/rover/motor. Never blocks on
  *                 the AI or the planner.
@@ -11,7 +11,15 @@
  *   ai       (10) channel "prudence/verifier". Untrusted proposals: size,
  *                 rate, sequence and freshness checks (Z3), then the
  *                 trajectory checks (Z4). Runs at the AI's own low priority,
- *                 so a flood cannot delay the control loop.
+ *                 so a flood cannot delay the control loop, and under
+ *                 SCHED_SPORADIC: at most AI_SS_BUDGET_MS of CPU per
+ *                 AI_SS_PERIOD_MS at that priority, then it drops below
+ *                 everything else until the budget is replenished.
+ *
+ * Every control cycle goes to the black box (/prudence_blackbox, see
+ * prudence_fmt.h), every AI verdict to the supervisor (model probation),
+ * and the cycle, proposal and plan boundaries to the kernel trace
+ * (TraceEvent user events).
  *
  * Source of the executed trajectory: a fresh accepted AI proposal, else the
  * verified A* fallback (Z5), else stop. Stop gates (Z6): link down, state
@@ -35,6 +43,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "plog.h"
 #include "prudence_ipc.h"
 #include "astar.h"
 #include "pursuit.h"
@@ -58,20 +67,14 @@
 #define LOOK_TIMEOUT_MS 3000
 #define HIST_BUCKET_US  10
 #define HIST_BUCKETS    1000
+#define AI_SS_PERIOD_MS 100         /* sporadic server for the AI thread     */
+#define AI_SS_BUDGET_MS 20
+#define AI_SS_LOW_PRIO  5
 
 enum { SRC_NONE, SRC_AI, SRC_ASTAR };
 static const char *SRC_NAMES[] = { "none", "AI (verified)", "A* fallback (verified)" };
 
-typedef enum {
-    NAV_WAIT_LINK, NAV_STATE_STALE, NAV_SENSOR_STALE, NAV_MAP_STALE, NAV_COLLIDED, NAV_NO_GOAL,
-    NAV_PLANNING, NAV_LOOKING, NAV_NO_PATH, NAV_TTC_STOP, NAV_DRIVING, NAV_GOAL_REACHED,
-    NAV_SLIP_STOP, NAV_TILT_STOP, NAV_RECOVERING, NAV_STUCK, NAV_DIG_IN, NAV_LOW_POWER
-} nav_state_t;
-static const char *NAV_NAMES[] = {
-    "WAIT LINK", "STATE STALE", "SENSOR STALE", "MAP STALE", "COLLIDED", "NO GOAL",
-    "PLANNING", "LOOKING", "NO SAFE PATH", "TTC STOP", "DRIVING", "GOAL REACHED",
-    "SLIP STOP", "TILT STOP", "RECOVERING", "STUCK", "DIG-IN STOP", "LOW POWER"
-};
+/* nav_state_t and NAV_NAMES: prudence_fmt.h (the black box records them). */
 
 /* Mobility monitor */
 #define SLIP_HOLD_MS     700    /* measured slip above TV_SLIP_STOP this long: stop   */
@@ -145,7 +148,7 @@ static vf_pt_t g_keep_xy[KEEP_MAX];
 static int g_keep_n;
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t g_replan = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t g_replan;   /* CLOCK_MONOTONIC: set up in main() */
 static traj_t g_astar, g_ai;
 static float g_astar_ms, g_verify_ms;
 static uint32_t g_ai_ok, g_ai_rej, g_ai_limited, g_ai_bad;
@@ -227,6 +230,8 @@ static void event(int level, const char *fmt, ...)
     buf[0] = (uint8_t)level;
     to_sim(SIM_EVENT, buf, (uint32_t)n + 1);
     printf("verifier: %s\n", (char *)buf + 1);
+    plog(level == SIM_EVENT_ALARM ? SLOG2_ERROR : level == SIM_EVENT_WARN ? SLOG2_WARNING : SLOG2_INFO,
+         (char *)buf + 1);
 }
 
 static void send_path(int kind, int verdict, const vf_pt_t *p, int n)
@@ -319,7 +324,7 @@ static int cut_path(vf_pt_t *p, int n, float keep_m)
  * any-angle smoothing), two alternatives that are pushed away from the
  * routes already found, and the plain shortest route (distance only, hazards
  * still blocked). Every candidate gets the full verification; among those
- * that pass, the one with the lowest score (energy weighted by risk) is
+ * that pass, the one with the lowest score (energy, distance, risk) is
  * driven. The others are shown in the sim with why they lost.
  *
  * The route being driven is a fifth candidate ("current", from where the
@@ -504,12 +509,24 @@ static void route_from_cells(route_t *rt, const as_pt_t *cells, int cn)
     }
 }
 
-/* Length, mean risk, energy and score. The score is energy weighted by
- * risk (the same weighting as the A* cost): on a solar rover energy is what
- * runs out, and it already counts what length alone misses (sand rolls
- * harder than bedrock, climbing costs, slip wastes wheel turns, slow ground
- * keeps the avionics awake longer). Sharp ground costs extra as the wheels
- * wear. Unseen ground counts as uncertain sand. */
+/* Length, mean risk, energy and score. Every candidate scored here has
+ * already passed the full safety check, so risk only breaks ties between
+ * safe routes; what decides is energy and distance:
+ *  - energy: on a solar rover it is what runs out, and it counts what length
+ *    alone misses (sand rolls harder than bedrock, climbing costs, slip
+ *    wastes wheel turns, slow ground keeps the avionics awake longer);
+ *  - distance: every metre is driving time taken from science and from the
+ *    communication windows, and more ground the rover has not seen up close.
+ *    SCORE_WH_PER_M makes a detour pay for itself: it must save about that
+ *    much energy (or risk) per extra metre.
+ * Before, the score was energy x (1 + 4 risk) with no distance term: a route
+ * 60 % longer for the same energy won on a slightly lower mean risk, and the
+ * rover drove wide loops around ground it was allowed to cross.
+ * Sharp ground costs extra as the wheels wear. Unseen ground counts as
+ * uncertain sand. */
+#define SCORE_RISK_W    1.0f      /* energy x (1 + this x mean risk)        */
+#define SCORE_WH_PER_M  0.04f     /* + this per metre (about half the drive
+                                     energy of a metre of soil)             */
 static void route_eval(route_t *rt, float p_awake_w)
 {
     float len = 0, rsum = 0, wh = 0, sharp = 0, z_prev = NAN;
@@ -555,7 +572,8 @@ static void route_eval(route_t *rt, float p_awake_w)
     rt->wh = wh;
     rt->sharp_m = sharp;
     float sharp_frac = len > 0.0f ? sharp / len : 0.0f;
-    rt->score = wh * (1.0f + 4.0f * rt->risk) * (1.0f + (wear_mult() - 1.0f) * sharp_frac);
+    rt->score = wh * (1.0f + SCORE_RISK_W * rt->risk) * (1.0f + (wear_mult() - 1.0f) * sharp_frac) +
+                SCORE_WH_PER_M * len;
 }
 
 /* Multiply the cost of every cell within r_m of the route by mult. */
@@ -679,6 +697,7 @@ static void *planner_thread(void *arg)
                 as_params_t p = { g_pmap.cls, g_pmap.x0, g_pmap.y0, g_pmap.cell_m, g_lim.lethal_r_m,
                                   1.1f, 4.0f, prior ? ORB_UNKNOWN_COST : 1.3f, 4, g_cost };
                 uint64_t t0 = now_ns();
+                tev(TEV_PLAN_BEGIN, 0, 0);
                 float gx = s.goal.x, gy = s.goal.y;
                 as_report_t r = as_plan(&p, s.st.x, s.st.y, gx, gy, cells, VF_MAX_PTS);
                 int alt = r.result == AS_GOAL_BLOCKED && goal_alternative(&p, &gx, &gy);
@@ -842,6 +861,7 @@ static void *planner_thread(void *arg)
                 g_astar.version++;
                 g_astar_ms = astar_ms;
                 if (vms > 0) g_verify_ms = vms;
+                tev(TEV_PLAN_END, r.result, (int)(astar_ms * 1000.0f));
 
                 /* Overlay lists and explanations. */
                 g_alt_ok_n = g_alt_bad_n = 0;
@@ -989,7 +1009,20 @@ static const char *ai_reason_name(int r)
 static void *ai_thread(void *arg)
 {
     name_attach_t *att = arg;
-    set_prio(PRIO_AI);
+    /* Sporadic server: untrusted input gets a bounded share of the CPU. */
+    struct sched_param sp;
+    memset(&sp, 0, sizeof sp);
+    sp.sched_priority = PRIO_AI;
+    sp.sched_ss_low_priority = AI_SS_LOW_PRIO;
+    sp.sched_ss_max_repl = 8;
+    sp.sched_ss_repl_period.tv_nsec = AI_SS_PERIOD_MS * 1000000L;
+    sp.sched_ss_init_budget.tv_nsec = AI_SS_BUDGET_MS * 1000000L;
+    int src = pthread_setschedparam(pthread_self(), SCHED_SPORADIC, &sp);
+    if (src != 0) {
+        fprintf(stderr, "verifier: SCHED_SPORADIC: %s, using FIFO\n", strerror(src));
+        set_prio(PRIO_AI);
+    }
+    int sup_coid = -1;
     static ai_proposal_t msg;
     static vf_pt_t traj[AI_MAX_PTS];
     uint32_t last_seq = 0;
@@ -1093,11 +1126,20 @@ static void *ai_thread(void *arg)
 
         /* Z4: the trajectory itself. */
         int n = msg.n;
+        tev(TEV_AI_PROPOSAL, (int)msg.seq, n);
         for (int i = 0; i < n; i++)
             traj[i] = (vf_pt_t){ msg.pts[i].x, msg.pts[i].y, msg.pts[i].v };
         vf_result_t r = verify_live(traj, n, s.st.x, s.st.y);
         int ok = r.reason == VF_OK;
         ai_reply(rcvid, ok, r.reason, r.value, r.limit);
+        tev(TEV_AI_VERDICT, ok, r.reason);
+        /* The supervisor judges new AI models on these. */
+        if (sup_coid < 0)
+            sup_coid = name_open(SUPERVISOR_NAME, 0);
+        if (sup_coid >= 0 && MsgSendPulse(sup_coid, -1, PULSE_AI_VERDICT, ok) == -1) {
+            name_close(sup_coid);
+            sup_coid = -1;
+        }
         send_path(SIM_PATH_AI_PROPOSAL, ok ? SIM_VERDICT_ACCEPTED : SIM_VERDICT_REJECTED, traj, n);
 
         pthread_mutex_lock(&g_lock);
@@ -1149,11 +1191,14 @@ static uint64_t g_last_tick;
 static uint32_t g_hist[HIST_BUCKETS + 1], g_hist_n, g_jit_max, g_jit_win;  /* g_jit_win: max since the last status */
 static uint32_t g_over1ms, g_over5ms;   /* periods late (or early) by more than 1 ms / 5 ms */
 
+static uint32_t g_last_jit_us;
+
 static void record_period(uint64_t t)
 {
     if (g_last_tick) {
         int64_t d = (int64_t)(t - g_last_tick) - CTL_PERIOD_NS;
         uint32_t us = (uint32_t)(llabs(d) / 1000);
+        g_last_jit_us = us;
         if (us > g_jit_max) g_jit_max = us;
         if (us > g_jit_win) g_jit_win = us;
         if (us > 1000) g_over1ms++;
@@ -1654,6 +1699,39 @@ static int power_hold(const snap_t *s)
     return m != PM_OK;
 }
 
+static bb_shm_t *g_bb;     /* black box, created by the supervisor */
+static void bb_open(void)
+{
+    int fd = shm_open(BB_SHM_NAME, O_RDWR, 0);
+    if (fd < 0)
+        return;
+    void *m = mmap(NULL, sizeof(bb_shm_t), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (m != MAP_FAILED && ((bb_shm_t *)m)->magic == BB_MAGIC && ((bb_shm_t *)m)->rec_size == sizeof(bb_rec_t))
+        g_bb = m;
+}
+
+static void bb_record(uint64_t t, const snap_t *s, float v, float w, int nav, int src)
+{
+    if (!g_bb)
+        return;
+    uint32_t h = g_bb->head;
+    bb_rec_t *r = &g_bb->rec[h % BB_N];
+    r->t_ns = t;
+    r->x = s->st.x; r->y = s->st.y; r->yaw = s->st.yaw;
+    r->pitch = s->st.pitch; r->roll = s->st.roll;
+    r->v_meas = s->st.v; r->v_cmd = v; r->w_cmd = w;
+    r->slip = g_slip;
+    r->soc = s->power_rx_ns ? s->power.battery_wh / fmaxf(s->power.battery_cap_wh, 1.0f) : -1.0f;
+    r->ai_ok = g_ai_ok; r->ai_rej = g_ai_rej;
+    r->nav = (uint16_t)nav;
+    r->src = (uint16_t)src;
+    r->jit_us = (uint16_t)(g_last_jit_us > 65535 ? 65535 : g_last_jit_us);
+    r->flags = (uint16_t)((s->link_up ? BB_F_LINK : 0) | (s->st.flags & SIM_STATE_COLLIDED ? BB_F_COLLIDED : 0) |
+                          (g_guard_on ? BB_F_GUARD : 0) | (g_recover ? BB_F_RECOVER : 0));
+    __atomic_store_n(&g_bb->head, h + 1, __ATOMIC_RELEASE);
+}
+
 static void control_tick(uint32_t tick)
 {
     uint64_t t = now_ns();
@@ -1822,6 +1900,7 @@ static void control_tick(uint32_t tick)
     }
     set_nav(n);
     motor_write(v, w);
+    bb_record(t, s, v, w, n, n == NAV_DRIVING ? g_src : SRC_NONE);
 }
 
 static void send_overlay(void)
@@ -1924,6 +2003,7 @@ int main(int argc, char **argv)
         else { fprintf(stderr, "usage: verifier [-P priority]\n"); return 2; }
     }
     setvbuf(stdout, NULL, _IOLBF, 0);
+    plog_init("verifier");
     g_lim = vf_default_limits();
     g_lim.keepout = g_keepout;      /* every check avoids keep-out zones */
 
@@ -1933,11 +2013,22 @@ int main(int argc, char **argv)
         sleep(1);
     }
 
+    bb_open();
+    printf("verifier: black box %s\n", g_bb ? "recording" : "not available");
     name_attach_t *att = name_attach(NULL, VERIFIER_NAME, 0);
     if (!att) {
         perror("verifier: name_attach");
         return 1;
     }
+    /* The planner's timed wait takes a CLOCK_MONOTONIC deadline: the condvar
+     * must use that clock too. With the default (CLOCK_REALTIME) the deadline
+     * is decades in the past, the wait returns at once and the planner spins
+     * on a whole CPU (found with a System Profiler trace). */
+    pthread_condattr_t ca;
+    pthread_condattr_init(&ca);
+    pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
+    pthread_cond_init(&g_replan, &ca);
+    pthread_condattr_destroy(&ca);
     pthread_t ptid, atid;
     if (pthread_create(&ptid, NULL, planner_thread, NULL) != 0 ||
         pthread_create(&atid, NULL, ai_thread, att) != 0) {
@@ -1968,7 +2059,9 @@ int main(int argc, char **argv)
         if (pulse.code != PULSE_TIMER)
             continue;
         tick++;
+        tev(TEV_CTL_BEGIN, (int)tick, 0);
         control_tick(tick);
+        tev(TEV_CTL_END, (int)tick, g_nav);
         if (tick % 10 == 0)
             heartbeat(&g_sup_coid, PROC_VERIFIER);
         if (tick % 50 == 0)
