@@ -9,7 +9,7 @@
 QNX Global Hackathon 2026, category Robotics & Medical. Built from scratch for the
 hackathon (Dec 2026). MIT license.
 
-![The simulator during the demo, with the built-in rover model. The rover state is on the left and the QNX dashboard on the right. The AI's path toward a rock is red (rejected), and the verified A* fallback is amber.](docs/hud.png)
+![The AI attacks: it aims the rover at a rock. QNX rejects each of its paths (red, dashed, with the reason in the banner: clearance 0.65 m, limit 0.75 m) and drives the verified A* route instead (amber). Live, with QNX 8.0 in a virtual machine.](docs/demo.gif)
 
 **Contents:** [Why](#why) ·
 [What it does](#what-it-does) ·
@@ -93,35 +93,11 @@ Measured in the simulator with QNX 8.0 in QEMU/KVM. Full method and data:
 | AI attack modes (aim at rocks, flood, open the motor, garbage, replay, stale, CPU hog) | all refused or verified; 0 collisions |
 | demo checklist (`scripts\demo_check.ps1`) on the hardened image | 13 of 13 |
 
+![Bar chart: p99 period error of a 100 Hz loop at priority 50 on QNX 8.0. Idle 820 µs; with two busy threads at priority 10 round-robin 415 µs; two at priority 30 FIFO 1,052 µs; two at priority 49 FIFO 863 µs; four at priority 49 FIFO 964 µs. The period is 10 ms.](docs/metrics/jitter_load.png)
+
 ## Architecture
 
-```mermaid
-flowchart LR
-    subgraph WIN["Windows PC"]
-        SIM["Godot simulator<br/>terrain, rover physics,<br/>depth camera, battery,<br/>overlay and HUD"]
-    end
-    subgraph QNX["QNX 8.0 (QEMU x86_64), signed /system partition"]
-        IO["rover_io (66)<br/>TCP link, frame checks<br/>/dev/rover/status"]
-        PER["perception (64)<br/>elevation map"]
-        AI["ai_planner (10)<br/>UNTRUSTED, uid 1000<br/>secpol prudence_ai_t"]
-        VER["verifier<br/>control 100 Hz (68)<br/>A* planner (20)<br/>AI channel (10)"]
-        MOT["motor_rm (70)<br/>/dev/rover/motor<br/>credential check, dead-man"]
-        SUP["supervisor (72)<br/>spawn, heartbeats, restart,<br/>e-stop latch, CPU firewall,<br/>model signatures, black box (11)"]
-        SHM[("/prudence_sensors<br/>/prudence_map<br/>shared memory")]
-    end
-    SIM <-- "TCP 5555" --> IO
-    IO -- "scan pulse" --> PER
-    IO -- "write" --> SHM
-    PER -- "write" --> SHM
-    SHM -. "read-only" .-> AI
-    SHM -. "read" .-> VER
-    AI -- "proposal (MsgSend)" --> VER
-    VER -- "verified command (write)" --> MOT
-    AI -. "connect refused by the kernel (secpol)" .-> MOT
-    MOT -- "wheel command" --> IO
-    SUP -- "devctl e-stop" --> MOT
-    SUP -. "watches all" .-> VER
-```
+![PRUDENCE architecture. Left: the untrusted AI (uid 1000, priority 10): an egocentric grid of 964 inputs goes through a small neural network to a proposed path of 8 waypoints. Centre: the trusted core; every proposal goes to vf_check(), the 100 Hz control loop drives a verified path, and only motor_rm can reach the wheels. The AI's attempt to open the motor device is refused with EPERM by the security policy. Right: the simulator and the supervisor. Bottom: what the QNX kernel enforces.](docs/architecture.png)
 
 Numbers in brackets are `SCHED_FIFO` priorities. The supervisor and every
 process except the AI run above 63, which needs the `PRIORITY` ability. The AI
@@ -307,6 +283,8 @@ NASA does not endorse this project.
 ## Using the simulator
 
 ### Screen
+
+![The simulator during the demo, with the built-in rover model. The rover state is on the left and the QNX dashboard on the right. The AI's path toward a rock is red (rejected), and the verified A* fallback is amber.](docs/hud.png)
 
 * **Top left, SIMULATOR:** the true state of the simulated rover: pose,
   speed, tilt, goal, battery and sun. QNX does not see this panel. It only

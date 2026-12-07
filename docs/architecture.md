@@ -4,6 +4,11 @@ This page explains how the QNX side is put together: the processes, how they
 talk, what each one is trusted with, and what happens when something fails.
 The [README](../README.md) has the overview and build steps.
 
+![PRUDENCE architecture: the untrusted AI on the left, the trusted core in the centre, the simulator and the supervisor on the right, and what the QNX kernel enforces at the bottom.](architecture.png)
+
+The image is drawn from `docs/design/architecture.html` (render it in a
+browser at 1600 x 900).
+
 ## 1. Processes
 
 Six programs run on QNX. The supervisor starts the other five and watches

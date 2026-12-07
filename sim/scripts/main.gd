@@ -5,6 +5,8 @@
 # Command-line options (after "--"):
 #   --host=127.0.0.1 --port=5555 --seed=42
 #   --screenshot=path.png --shot-after=6   save one frame, for docs and CI
+#   --record=dir --record-from=10 --record-for=12 --record-fps=12
+#                                           save JPEG frames, for the README GIF
 #   --quit-after=10                         exit after N seconds
 #   --top-view=1                            start in the top-down camera
 #   --freeze-at=12 --freeze-for=3           freeze the depth sensor (fault test)
@@ -50,6 +52,12 @@ var port := 5555
 var world_seed := 42
 var screenshot := ""
 var shot_after := 6.0
+var record_dir := ""            # --record: frame folder (docs GIF)
+var record_from := 0.0
+var record_for := 10.0
+var record_fps := 12.0
+var _rec_t := 0.0
+var _rec_n := 0
 var quit_after := 0.0
 var top_view := false
 var freeze_at := 0.0
@@ -210,6 +218,10 @@ func _parse_args() -> void:
             "seed": world_seed = int(kv[1])
             "screenshot": screenshot = kv[1]
             "shot-after": shot_after = float(kv[1])
+            "record": record_dir = kv[1]
+            "record-from": record_from = float(kv[1])
+            "record-for": record_for = float(kv[1])
+            "record-fps": record_fps = maxf(1.0, float(kv[1]))
             "quit-after": quit_after = float(kv[1])
             "top-view": top_view = kv[1] != "0"
             "freeze-at": freeze_at = float(kv[1])
@@ -251,7 +263,7 @@ func _view_aids() -> void:
 # screen and cut the HUD. Shrink it to the usable screen area (16:9 kept).
 # Screenshot runs keep the full size, so saved images match.
 func _fit_window() -> void:
-    if DisplayServer.get_name() == "headless" or screenshot != "":
+    if DisplayServer.get_name() == "headless" or screenshot != "" or record_dir != "":
         return
     var scr := DisplayServer.window_get_current_screen()
     var r := DisplayServer.screen_get_usable_rect(scr)
@@ -510,6 +522,8 @@ func _on_message(type: int, payload: PackedByteArray) -> void:
             _status.merge(st, true)
             if st.has("ctl_jit_win_us"):
                 hud.push_jitter(float(st["ctl_jit_win_us"]))
+                if log_stdout:   # worst control-period error since the last status (docs/metrics chart)
+                    print("[%.1f] JIT %d" % [_elapsed(), int(st["ctl_jit_win_us"])])
                 if _elapsed() > 5.0:
                     _jit_win_max = maxi(_jit_win_max, int(st["ctl_jit_win_us"]))
         Proto.MAP:
@@ -737,6 +751,12 @@ func _process(delta: float) -> void:
         await RenderingServer.frame_post_draw
         get_viewport().get_texture().get_image().save_png(path)
         print("screenshot saved: ", path)
+    if record_dir != "" and elapsed >= record_from and elapsed < record_from + record_for:
+        _rec_t += delta
+        if _rec_n == 0 or _rec_t >= 1.0 / record_fps:
+            _rec_t = 0.0
+            get_viewport().get_texture().get_image().save_jpg("%s/f_%04d.jpg" % [record_dir, _rec_n], 0.92)
+            _rec_n += 1
     var goal_quit := _quit_at_ms > 0 and Time.get_ticks_msec() >= _quit_at_ms
     if goal_quit or (quit_after > 0.0 and elapsed >= quit_after):
         print("quit: link=%s rx=%d tx=%d scans=%d collisions=%d pose=(%.2f, %.2f) goal=(%.1f, %.1f)" % [

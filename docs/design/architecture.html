@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<style>
+  html,body{margin:0;width:1600px;height:900px;background:#f4f3ee;overflow:hidden;
+    font-family:"Google Sans","Google Sans Text",sans-serif;color:#1f1f1f}
+  .a{position:absolute;box-sizing:border-box}
+  .title{left:56px;top:30px;font-size:46px;font-weight:700;letter-spacing:-.6px}
+  .sec{font-size:15px;font-weight:600;letter-spacing:1.6px;text-transform:uppercase;color:#1e6b5c;text-align:center}
+  .sec.red{color:#b3261e}
+  .b{border-radius:8px;border:1.5px solid;display:flex;flex-direction:column;justify-content:center;
+     align-items:center;text-align:center;font-size:17px;line-height:1.3;padding:0 10px}
+  .b small{font-size:14.5px;color:#3c3c3c}
+  .dash{border:1.5px dashed #8d8d8d;background:#f4f3ee;font-weight:600;white-space:nowrap}
+  .green{background:#d9f1df;border-color:#6aae7c}
+  .blue{background:#d6ebf7;border-color:#6aa9d2}
+  .lav{background:#e2e5fb;border-color:#8d95e2}
+  .peach{background:#fde5cd;border-color:#e3a062}
+  .pink{background:#fbe1e4;border-color:#dc8592}
+  .cont{background:#e9e4d9;border:1.5px solid #cfc6b4;border-radius:12px}
+  .w{background:#fff;border:1.5px solid #2f6f62;border-radius:8px;padding:10px 16px;font-size:17px;line-height:1.3}
+  .w b{font-weight:600;display:block;font-size:18px}
+  .w span{color:#3c3c3c;font-size:15px}
+  .k{background:#16191d;border-radius:8px;padding:12px 18px;color:#fff;font-size:17px;line-height:1.3}
+  .k b{font-weight:600;display:block;font-size:19px}
+  .k span{color:#c9cdd2;font-size:15px}
+  .lab{position:absolute;font-size:16px;font-weight:600;color:#1e6b5c;white-space:nowrap}
+  .lab.red{color:#b3261e}
+  .vert{transform:rotate(-90deg);transform-origin:left top}
+  .chip{display:inline-block;background:#fff;border:1.5px solid #cfc6b4;border-radius:8px;padding:6px 12px;margin-right:8px;font-size:15px}
+  .note{background:#fff;border:1.5px dashed #c5221f;border-radius:8px;padding:10px 14px;font-size:15px;line-height:1.45;color:#3c3c3c}
+  .note b{color:#b3261e;font-weight:600;font-size:16px}
+  .prio{font-family:"Google Sans Code","Google Sans",monospace}
+</style></head><body>
+<div class="a title">Architecture: the AI suggests, QNX decides</div>
+
+<!-- ============ LEFT: untrusted AI ============ -->
+<div class="a sec red" style="left:56px;top:146px;width:410px">Untrusted AI · uid 1000 · priority 10</div>
+<div class="a b dash" style="left:56px;top:178px;width:410px;height:42px">Path proposal · 8 waypoints · 6 m</div>
+<div class="a b lav" style="left:56px;top:244px;width:410px;height:42px">Linear head → 16 outputs = 8 × (x, y)</div>
+<div class="a cont" style="left:56px;top:308px;width:410px;height:136px"></div>
+<div class="a" style="left:74px;top:356px;font-size:22px;font-weight:500">MLP</div>
+<div class="a b green" style="left:142px;top:318px;width:308px;height:36px">Dense 128 · ReLU</div>
+<div class="a b blue" style="left:142px;top:372px;width:308px;height:36px">Dense 256 · ReLU</div>
+<div class="a" style="left:142px;top:415px;width:308px;font-size:13.5px;color:#5b5b5b;text-align:center">behaviour cloning + DAgger · runs in plain C</div>
+<div class="a b pink" style="left:56px;top:466px;width:410px;height:62px">Egocentric grid · 964 inputs<small>3 channels × 20 × 16 cells (blocked, unknown, risk) + goal</small></div>
+<div class="a b dash" style="left:56px;top:552px;width:410px;height:42px">Elevation map · read-only (PROT_READ)</div>
+<div class="a note" style="left:56px;top:630px;width:410px"><b>Denied and locked</b><br>fork · setuid · every privileged ability<br>kernel priority cap 15 · CPU budget 80 % / 2 s<br>secpol: may not open the motor device</div>
+
+<!-- ============ CENTER: trusted core ============ -->
+<div class="a sec" style="left:600px;top:146px;width:410px">Trusted core · root · SCHED_FIFO</div>
+<div class="a k" style="left:600px;top:178px;width:410px;height:72px"><b>motor_rm · /dev/rover/motor <span class="prio">· 70</span></b><span>the only path to the wheels · 50 ms dead-man</span></div>
+<div class="a w" style="left:600px;top:300px;width:410px"><b>Control loop · 100 Hz <span class="prio">· 68</span></b><span>AI path if verified, else A*, else stop</span></div>
+<div class="a w" style="left:600px;top:420px;width:410px"><b>vf_check()</b><span>clearance · unseen ground · tilt · slip<br>curvature · speed · belly clearance</span></div>
+<div class="a w" style="left:600px;top:560px;width:410px"><b>Trusted A* planner <span class="prio">· 20</span></b><span>5 route candidates, each through vf_check()</span></div>
+<div class="a w" style="left:600px;top:676px;width:410px"><b>rover_io <span class="prio">66</span> + perception <span class="prio">64</span></b><span>every sim frame checked · 256 × 256 elevation map</span></div>
+
+<!-- ============ RIGHT: simulator + supervisor ============ -->
+<div class="a sec" style="left:1144px;top:146px;width:400px">Hardware · simulated</div>
+<div class="a b dash" style="left:1144px;top:178px;width:400px;height:72px">Godot simulator on Windows<small style="font-weight:400">terrain, rover physics, depth camera, battery</small></div>
+<div class="a sec" style="left:1144px;top:290px;width:400px">Supervisor · priority 72</div>
+<div class="a cont" style="left:1144px;top:322px;width:400px;height:330px"></div>
+<div class="a b green" style="left:1162px;top:338px;width:364px;height:50px">Spawns each process with its secpol type</div>
+<div class="a b blue" style="left:1162px;top:400px;width:364px;height:50px">Heartbeats · restart on crash or hang</div>
+<div class="a b peach" style="left:1162px;top:462px;width:364px;height:50px">AI firewall · priority cap · CPU budget</div>
+<div class="a b lav" style="left:1162px;top:524px;width:364px;height:50px">Signed models · probation · rollback</div>
+<div class="a b pink" style="left:1162px;top:586px;width:364px;height:50px">E-stop latch · black box, 10 s at 100 Hz</div>
+<div class="a b dash" style="left:1144px;top:680px;width:400px;height:42px;font-weight:500;font-size:16px">Operator tools · modelctl · bbdump · roverwatch</div>
+
+<!-- ============ BOTTOM: kernel ============ -->
+<div class="a" style="left:56px;top:790px;width:1488px;height:70px;border-top:1.5px solid #cfc6b4;padding-top:18px">
+  <span class="sec" style="display:inline-block;margin-right:18px;text-align:left">QNX 8.0 kernel enforces</span>
+  <span class="chip">procnto -P16 priority cap</span><span class="chip">-qt path trust</span><span class="chip">secpol type per process</span><span class="chip">QNX Trusted Disk signed partition</span><span class="chip">TIMER_PRECISE pulses</span><span class="chip">separate address spaces</span>
+</div>
+
+<svg class="a" style="left:0;top:0" width="1600" height="900">
+  <defs>
+    <marker id="d" markerWidth="9" markerHeight="9" refX="7.5" refY="4.5" orient="auto"><path d="M0,0 L9,4.5 L0,9 z" fill="#2b2b2b"/></marker>
+    <marker id="t" markerWidth="9" markerHeight="9" refX="7.5" refY="4.5" orient="auto"><path d="M0,0 L9,4.5 L0,9 z" fill="#1e6b5c"/></marker>
+    <marker id="r" markerWidth="9" markerHeight="9" refX="7.5" refY="4.5" orient="auto"><path d="M0,0 L9,4.5 L0,9 z" fill="#b3261e"/></marker>
+  </defs>
+  <!-- left stack, bottom to top -->
+  <g stroke="#2b2b2b" stroke-width="1.6" fill="none" marker-end="url(#d)">
+    <path d="M261,552 L261,534"/>
+    <path d="M261,466 L261,450"/>
+    <path d="M261,308 L261,292"/>
+    <path d="M261,244 L261,226"/>
+    <path d="M296,372 L296,360"/>
+  </g>
+  <!-- center stack, bottom to top -->
+  <g stroke="#2b2b2b" stroke-width="1.6" fill="none" marker-end="url(#d)">
+    <path d="M805,676 L805,642"/>
+    <path d="M805,560 L805,516"/>
+    <path d="M805,420 L805,378"/>
+    <path d="M805,300 L805,256"/>
+  </g>
+  <!-- AI -> motor: refused -->
+  <path d="M466,192 L593,192" stroke="#b3261e" stroke-width="2" stroke-dasharray="7 5" fill="none" marker-end="url(#r)"/>
+  <g stroke="#b3261e" stroke-width="2.6"><path d="M522,182 L540,200"/><path d="M540,182 L522,200"/></g>
+  <!-- AI proposal -> vf_check -->
+  <path d="M466,210 L556,210 L556,462 L593,462" stroke="#1e6b5c" stroke-width="2" fill="none" marker-end="url(#t)"/>
+  <!-- map -> AI (read-only) -->
+  <path d="M600,712 L516,712 L516,573 L473,573" stroke="#1e6b5c" stroke-width="2" fill="none" marker-end="url(#t)"/>
+  <!-- motor -> simulator -->
+  <path d="M1010,214 L1137,214" stroke="#1e6b5c" stroke-width="2" fill="none" marker-end="url(#t)"/>
+  <!-- simulator -> rover_io -->
+  <path d="M1144,238 L1077,238 L1077,712 L1017,712" stroke="#1e6b5c" stroke-width="2" fill="none" marker-end="url(#t)"/>
+</svg>
+
+<div class="lab red" style="left:472px;top:158px">open() → EPERM</div>
+<div class="lab vert" style="left:563px;top:440px">MsgSend → verdict</div>
+<div class="lab vert" style="left:522px;top:700px">shared memory</div>
+<div class="lab" style="left:1022px;top:186px">wheels</div>
+<div class="lab vert" style="left:1084px;top:612px">state · depth scans · TCP 5555</div>
+<div class="lab" style="left:815px;top:270px">write() every 10 ms</div>
+<div class="lab" style="left:815px;top:386px">verified path</div>
+<div class="lab" style="left:815px;top:526px">route</div>
+<div class="lab" style="left:815px;top:648px">map</div>
+</body></html>

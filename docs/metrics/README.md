@@ -47,6 +47,10 @@ Each case is 3000 periods. What this shows:
   `TIMER_PRECISE`. `ClockPeriod()` cannot be changed on this target ("Not
   supported"): QNX 8 is tickless.
 
+![p99 period error per load case, from the table above](jitter_load.png)
+
+The chart is drawn by `docs/design/jitter_chart.py` from this table.
+
 ## 2. 50-run soak test
 
 `scripts/soak.ps1` runs world seeds 1 to 50. Each run starts PRUDENCE fresh and
@@ -203,3 +207,38 @@ success.
 | A faulty model passed probation (45% rejected against a 50% limit) | the limit was too loose, and the test model too mild | the limit is the normal rate + 20 points (at least 35%); the test model zigzags harder |
 | The rover took long detours to save a little energy | the route score had no distance term | `score = Wh x (1 + risk) x wear + 0.04 Wh/m x length` |
 | The AI got every ability in secpol learning mode, called `setuid(0)` and froze the VM with a CPU hog | in `--secpol=open` mode an unrestricted type gets every permission, and that overrides the process's own `procmgr_ability()` locks | the PRUDENCE types are declared `restricted`, and their rules are written by hand (`qnx/image/prudence.secpol`) |
+
+## 6. The CPU-hog attack and the virtual machine
+
+The CPU-hog attack (AI mode `hog`, key 9) raises the AI's priority as far as
+the kernel allows and spins a thread on every CPU. Run without a break, it is
+caught every time: the kernel caps the AI at 15, the supervisor kills it,
+quarantines it for 3 s, and after 5 deaths stops restarting it. The rover
+drove on the trusted planner and reached its goal with 0 collisions.
+
+We measured the control loop during that attack (`--ai-mode=hog --log=1`,
+flat world, seed 3, 75 s; the simulator logs each status window as `JIT`):
+
+| run | p99 | max | periods > 1 ms | > 5 ms |
+|---|---:|---:|---:|---:|
+| normal AI | 530 µs | 2,747 µs | 15 | 0 |
+| AI CPU-hog attack, repeated 6 times | 3,570 µs | 6,318 µs | 489 | 14 |
+
+The late periods came in bursts of about 2.5 s after each kill, and stopped
+once the AI was no longer restarted. To find out who delayed the loop, we ran
+`rt_probe` at priority 80 during the same attack. Priority 80 is above every
+PRUDENCE thread (the highest is 72), so nothing PRUDENCE runs can preempt it:
+
+| during the hog attack | p99 | max | periods > 1 ms |
+|---|---:|---:|---:|
+| control loop, priority 68 | 4,130 µs | 5,422 µs | 328 |
+| reference probe, priority 80 | 4,315 µs | 5,404 µs | 297 |
+
+The probe was late by the same amount at the same time. The delay therefore
+does not come from QNX scheduling: it comes from below the guest, where the
+host stalls the virtual CPUs (QEMU nested in WSL2, as in section 1). While a
+kernel trace (`scripts/qnx_trace.sh`) was recording, the same attack gave a
+p99 of 733 µs and a max of 2,133 µs, which also points at the host rather than
+the guest. No period came near a missed tick (10 ms), and no stop gate fired.
+These numbers need to be measured again on real hardware.
+
