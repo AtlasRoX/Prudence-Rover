@@ -47,7 +47,7 @@ const WARN_WORDS := "ATTACK|A\\* fallback|fallback|STALE|HOLDING|LOW POWER|SLIP 
 const BAD_WORDS := "DOWN|E-STOP|ESTOP|REJECTED|EMBEDDED|COLLISION|TIPPED|FAULT|BROWNOUT|refused"
 const VERDICT_SECONDS := 2.5
 
-const HELP_SHORT := [["H", "legend and keys"], ["Tab", "detail"], ["V", "camera"],
+const HELP_SHORT := [["H", "legend and keys"], ["Tab", "detail"], ["V", "camera: %s"],
     ["1-9", "AI attacks"], ["K F L", "faults"], ["R", "new world"]]
 # Legend rows: [label, [[colour, text], ...]]; each entry gets a colour swatch.
 # The dashed look of rejected paths is named too, for colour-blind viewers.
@@ -66,7 +66,8 @@ const LEGEND := [
 const KEYS := [
     "KEYS",
     "  HUD      Tab full / clean / compact   H this legend   J jitter graph",
-    "  camera   V chase / side / cinematic / free   C top view",
+    "  camera   V next view, Shift+V back: chase, side, front, driver,",
+    "           overhead, top, cinematic, free   C top view and back",
     "           right-drag orbit   wheel zoom   click: new goal",
     "  world    R new world   T restart run   P points   G QNX map",
     "  AI       1 normal  2 rocks  3 flood  4 escape  5 garbage",
@@ -163,6 +164,7 @@ var _font: SystemFont
 var _font_bold: SystemFont
 var _verdict_t := 0.0
 var _help_long := false
+var _view_name := "free"
 var _graph_on := true
 var _strip: RichTextLabel
 var mode := Mode.FULL
@@ -373,6 +375,12 @@ func show_graph(on: bool) -> void:
     _graph_on = on
 
 
+# The camera view, shown in the one-line key hint.
+func set_view_name(n: String) -> void:
+    _view_name = n
+    _set_help()
+
+
 # H: one-line key hint <-> full legend and key list.
 func toggle_help() -> void:
     _help_long = not _help_long
@@ -416,8 +424,9 @@ func _set_help() -> void:
     else:
         var parts := PackedStringArray()
         for kv in HELP_SHORT:
+            var label: String = kv[1] % _view_name if "%s" in kv[1] else kv[1]
             parts.append("[b][color=#%s]%s[/color][/b] [color=#%s]%s[/color]" % [
-                TITLE.to_html(false), kv[0], INK_DIM.to_html(false), kv[1]])
+                TITLE.to_html(false), kv[0], INK_DIM.to_html(false), label])
         _help.text = "    ".join(parts)
     _help.reset_size()
 

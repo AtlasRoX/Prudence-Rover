@@ -44,6 +44,8 @@ var _rut_l := PackedVector3Array()
 var _rut_r := PackedVector3Array()
 var _rut_mesh: MeshInstance3D
 var _rut_chunks: Array[MeshInstance3D] = []
+var _scale := 1.0          # line width factor: grows with camera distance
+var _last := {}            # path key -> [kind, verdict, points], to redraw at a new width
 
 
 func _ready() -> void:
@@ -218,7 +220,9 @@ func set_path(kind: int, verdict: int, points: PackedVector2Array) -> void:
     var im: ImmediateMesh = _paths[key].mesh
     if points.is_empty():
         im.clear_surfaces()
+        _last.erase(key)
         return
+    _last[key] = [kind, verdict, points]
     var col := COL_EXECUTED
     var width := 0.22
     var lift := 0.12 + 0.02 * kind
@@ -232,7 +236,7 @@ func set_path(kind: int, verdict: int, points: PackedVector2Array) -> void:
                 var t := TAU * a / 24.0
                 ring.append(Vector3(c.x + cos(t) * KEEPOUT_R, 0.0, -(c.y + sin(t) * KEEPOUT_R)))
             lines.append(ring)
-        _ribbon(im, lines, 0.09, COL_KEEPOUT, 0.1)
+        _ribbon(im, lines, 0.09 * _scale, COL_KEEPOUT, 0.1)
         return
     var cur := PackedVector3Array()
     for p in points:
@@ -261,7 +265,7 @@ func set_path(kind: int, verdict: int, points: PackedVector2Array) -> void:
     # telling red from green.
     if verdict == Proto.VERDICT_REJECTED and (kind == Proto.PATH_AI_PROPOSAL or kind == Proto.PATH_ALTERNATIVE):
         lines = _dashes(lines)
-    _ribbon(im, lines, width, col, lift)
+    _ribbon(im, lines, width * _scale, col, lift)
 
 
 # Every other 0.4 m piece of each (densified) line.
@@ -273,6 +277,19 @@ func _dashes(lines: Array[PackedVector3Array]) -> Array[PackedVector3Array]:
     return out
 
 
+# Line width factor from the camera distance (main.gd). Paths and the track
+# are redrawn only when it changes by more than 15%.
+func set_line_scale(k: float) -> void:
+    if absf(k - _scale) < 0.15 * _scale:
+        return
+    _scale = k
+    for key in _last.keys():
+        var a: Array = _last[key]
+        set_path(a[0], a[1], a[2])
+    if _track.size() > 1:
+        _ribbon(_track_mesh.mesh, [_track], 0.07 * _scale, COL_TRACK, 0.06)
+
+
 func add_track_point(gpos: Vector3) -> void:
     var flat := Vector3(gpos.x, 0.0, gpos.z)
     if _track.size() > 0 and _track[_track.size() - 1].distance_to(flat) < 0.15:
@@ -280,7 +297,7 @@ func add_track_point(gpos: Vector3) -> void:
     _track.append(flat)
     if _track.size() > MAX_TRACK:
         _track = _track.slice(_track.size() - MAX_TRACK)
-    _ribbon(_track_mesh.mesh, [_track], 0.07, COL_TRACK, 0.06)
+    _ribbon(_track_mesh.mesh, [_track], 0.07 * _scale, COL_TRACK, 0.06)
 
 
 # Wheel ruts: one dark strip per side, built in chunks so a long drive

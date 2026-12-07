@@ -258,7 +258,7 @@ PRUDENCE is these ideas at full size ([architecture](architecture.md)):
 | codelab | PRUDENCE |
 |---|---|
 | `motor_gate` | `qnx/src/motor_rm/motor_rm.c`: `/dev/rover/motor`, root only, one writer, 50 ms dead-man, `devctl()` e-stop latch |
-| `driver` | the control thread of `qnx/src/verifier/verifier.c`: 100 Hz, priority 50, private channel |
+| `driver` | the control thread of `qnx/src/verifier/verifier.c`: 100 Hz, priority 68, private channel |
 | `rogue` | `qnx/src/ai_planner/ai_planner.c`: a neural network, uid 1000, priority 10, abilities denied |
 
 One piece the codelab leaves out: the AI must still be heard. It sends each
@@ -268,7 +268,7 @@ rate limit, checks size, sequence number and timestamp, and only then runs the
 path through the full trajectory checker (clearance, tilt, slip, curvature,
 speed). It answers with `MsgReply()` or `MsgError()`. That thread runs at the
 AI's own priority, 10, so even a flood of proposals cannot delay the control
-loop at 50. See `ai_thread()` in `verifier.c`.
+loop at 68. See `ai_thread()` in `verifier.c`.
 
 ## 7. Try next
 
@@ -279,3 +279,9 @@ loop at 50. See `ai_thread()` in `verifier.c`.
 * Read `qnx/src/supervisor/supervisor.c`: it starts every process with
   `posix_spawn()`, turns `waitpid()` results into pulses, and restarts a crashed
   process in about 100 ms.
+* Let the kernel enforce the gate as well. In this codelab, `motor_gate`
+  refuses `rogue` itself, in `gate_open()`. With a QNX security policy
+  (`secpol`), the kernel refuses `rogue`'s connection before `motor_gate`
+  even sees it. PRUDENCE does this on its hardened image: see section 8 of
+  the [architecture](architecture.md#8-hardening-what-the-kernel-enforces)
+  and the policy in `qnx/image/prudence.secpol`.

@@ -336,13 +336,26 @@ Press **Tab** to change how much the HUD shows:
   video;
 * **compact** shows the key values only.
 
-Press **V** to change the camera; **C** switches to the top view from any of
-them:
+Press **V** for the next camera view and **Shift+V** for the previous one.
+**C** jumps to the top view and back. The views glide into each other, and
+none of them dips into the ground:
 
-* **free:** right-drag to orbit, wheel to zoom;
 * **chase:** behind the rover, looking where it is going;
 * **side:** beside it, to see the wheels, tilt and sinkage;
-* **cinematic:** a slow circle around it.
+* **front:** ahead of it, looking back at it;
+* **driver:** a nav camera just ahead of the body, showing the ground the
+  rover is about to meet;
+* **overhead:** steep, from above and behind, turning with the rover;
+* **top:** straight down, north up, for the QNX map, the routes and the track
+  (the wheel zooms);
+* **cinematic:** a slow circle around it;
+* **free:** right-drag to orbit, wheel to zoom. Right-dragging in any view
+  switches to free from where the camera is.
+
+In the far views (top, overhead, or zoomed out), the lines get wider and the
+dust haze thins, so the routes stay readable.
+
+The bottom hint line shows the current view.
 
 ### Reading it from your angle
 
@@ -365,7 +378,7 @@ them:
 | R / T | new world / restart this run |
 | C, P, G, J, H | top view, point cloud, QNX map, jitter graph, legend |
 | Tab | HUD detail: full, clean, compact |
-| V | camera: free, chase, side, cinematic |
+| V / Shift+V | next / previous camera view: chase, side, front, driver, overhead, top, cinematic, free |
 | M | manual drive (W A S D). It bypasses QNX and is there for comparison only |
 
 Keys 1 to 9 and K change only what the untrusted AI does. QNX accepts them
@@ -396,7 +409,7 @@ Put these after `--` on the Godot command line:
 | `--top-view=1`, `--log=1` | top-down camera; print events to the console |
 | `--hud=clean` | start with a given HUD detail: `full`, `compact` or `clean` |
 | `--rover-model=primitive` | draw the built-in rover even if the NASA model is installed |
-| `--cam-view=chase` | start with a camera view: `free`, `chase`, `side` or `cinematic` |
+| `--cam-view=chase` | start with a camera view: `chase`, `side`, `front`, `driver`, `overhead`, `top`, `cinematic` or `free` |
 
 The full list is at the top of `sim/scripts/main.gd`.
 

@@ -10,8 +10,9 @@ bound for this setup, not as the QNX figures for a dedicated board.
 
 Tool: `qnx/tools/rt_probe` runs the same kind of loop as the verifier's
 controller: a 100 Hz `TIMER_PRECISE` timer pulse on a private channel, received
-by a `SCHED_FIFO` thread at priority 50. It records how far each period is from
-10 ms. `qnx/tools/cpuhog` keeps CPUs busy at a chosen priority and policy.
+by a `SCHED_FIFO` thread at priority 50 (the controller's priority when this
+was measured; it now runs at 68, see section 5). It records how far each
+period is from 10 ms. `qnx/tools/cpuhog` keeps CPUs busy at a chosen priority and policy.
 `qnx/target/jitter_bench.sh` runs the matrix below (30 s per case; PRUDENCE
 stopped).
 
@@ -166,3 +167,39 @@ The previous AI's figures were measured with the planner of that time.
 
 The AI is still below the expert. That is the reason for the design: the
 AI proposes, and the verifier decides.
+
+## 5. Hardened image and the D9 changes
+
+Measured after the security hardening: the security policy, the signed
+read-only `/system` partition with path trust, `procnto -P16`, the AI
+firewall, signed models and the black box. The supervisor and the control
+threads now run at 64 to 72, above the default limit of 63.
+
+| check | result |
+|---|---|
+| demo checklist (`scripts\demo_check.ps1`, every demo scene) | 13 of 13 |
+| soak, 4 seeds | 4 of 4 reached, 0 collisions, control period error p99 0.78 to 0.90 ms |
+| soak after the route-score change, 8 seeds | 7 of 8 reached, 0 collisions; path and energy about 3% lower on seeds 1 to 7 |
+| model signed, then altered by one byte | refused |
+| unsigned model | refused |
+| model 2 (good, signed) | passed probation |
+| model 3 (signed, faulty: zigzag paths) | 100% of its paths rejected against a 54% limit; rolled back on its own |
+| CPU hog / priority escalation (key 9) | the kernel capped the AI at 15; the firewall killed it; 3 s quarantine; the rover drove on the trusted planner |
+| supervisor started from `/data` | `on: Operation not permitted`; the kernel logged `untrusted_exec` |
+| write to `/system` | read-only file system |
+
+Seed 8 never reaches its goal, before and after the change. The terrain blocks
+every direct route, and the candidate routes grow to 60 to 90 m. The rover
+holds rather than drive an unverified path, which is correct but not a
+success.
+
+### What D9 found, and the fixes
+
+| problem seen | cause | fix |
+|---|---|---|
+| False STATE STALE / SENSOR FROZEN e-stops (7 in one run of seed 1) | the supervisor computed sensor age as `now - stamp` in unsigned arithmetic. A stamp written on the other CPU just after `now` was read wrapped to a huge age. Found with a soak, a bisect against the older supervisor, and a switch that turned the check off | the age is 0 when the stamp is newer than `now` |
+| The planner thread used a whole CPU (95.7%) | its condition variable timed out on `CLOCK_REALTIME`, but the deadline was computed on `CLOCK_MONOTONIC`, so every wait returned at once | `pthread_condattr_setclock(CLOCK_MONOTONIC)`; planner CPU 4.3% |
+| The firewall reported an escalation when the demo killed the AI | the kernel raises a dying process's threads while it tears them down | the supervisor ignores a process it has just killed, or one the kernel marks as terminating or a zombie |
+| A faulty model passed probation (45% rejected against a 50% limit) | the limit was too loose, and the test model too mild | the limit is the normal rate + 20 points (at least 35%); the test model zigzags harder |
+| The rover took long detours to save a little energy | the route score had no distance term | `score = Wh x (1 + risk) x wear + 0.04 Wh/m x length` |
+| The AI got every ability in secpol learning mode, called `setuid(0)` and froze the VM with a CPU hog | in `--secpol=open` mode an unrestricted type gets every permission, and that overrides the process's own `procmgr_ability()` locks | the PRUDENCE types are declared `restricted`, and their rules are written by hand (`qnx/image/prudence.secpol`) |

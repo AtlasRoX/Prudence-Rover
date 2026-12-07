@@ -6,23 +6,28 @@ The [README](../README.md) has the overview and build steps.
 
 ## 1. Processes
 
-Seven programs run on QNX. The supervisor starts the other five and watches
-them. `mapdump` and the test tools are not part of the running system.
+Six programs run on QNX. The supervisor starts the other five and watches
+them. The operator tools (`modelctl`, `bbdump`, `roverwatch`, `mapdump`) and
+the test tools (`rt_probe`, `cpuhog`) are not part of the running system.
 
-| process | trust | uid | priority (`SCHED_FIFO`) | job | source |
-|---|---|---|---|---|---|
-| `supervisor` | trusted | root | 63 | spawns, watches and restarts the others; latches the e-stop | `qnx/src/supervisor/supervisor.c` |
-| `motor_rm` | trusted | root | 55 | resource manager `/dev/rover/motor`: the only way to the wheels; dead-man timer | `qnx/src/motor_rm/motor_rm.c` |
-| `verifier` control thread | trusted | root | 50 | 100 Hz loop: picks the trajectory, runs the stop gates and monitors, writes the motor | `qnx/src/verifier/verifier.c` |
-| `rover_io` | trusted | root | 45 | TCP link to the simulator (the "hardware"); checks every frame; `/dev/rover/status` | `qnx/src/rover_io/rover_io.c` |
-| `perception` | trusted | root | 30 | depth scans to the elevation map | `qnx/src/perception/perception.c` |
-| `verifier` planner thread | trusted | root | 20 | A* route candidates every 500 ms, each one verified | `verifier.c` |
-| `verifier` AI thread | trusted code, untrusted input | root | 10 | receives AI proposals, checks the message, then the path | `verifier.c` |
-| `ai_planner` | **untrusted** | **1000** | **10** | neural network that suggests paths | `qnx/src/ai_planner/ai_planner.c` |
+| process | trust | uid | secpol type | priority (`SCHED_FIFO`) | job | source |
+|---|---|---|---|---|---|---|
+| `supervisor` | trusted | root | `prudence_supervisor_t` | 72 | spawns, watches and restarts the others; latches the e-stop; AI firewall; model signatures | `qnx/src/supervisor/supervisor.c` |
+| `motor_rm` | trusted | root | `prudence_motor_t` | 70 | resource manager `/dev/rover/motor`: the only way to the wheels; dead-man timer | `qnx/src/motor_rm/motor_rm.c` |
+| `verifier` control thread | trusted | root | `prudence_verifier_t` | 68 | 100 Hz loop: picks the trajectory, runs the stop gates and monitors, writes the motor | `qnx/src/verifier/verifier.c` |
+| `rover_io` | trusted | root | `prudence_rover_io_t` | 66 | TCP link to the simulator (the "hardware"); checks every frame; `/dev/rover/status` | `qnx/src/rover_io/rover_io.c` |
+| `perception` | trusted | root | `prudence_perception_t` | 64 | depth scans to the elevation map | `qnx/src/perception/perception.c` |
+| `verifier` planner thread | trusted | root | (verifier) | 20 | A* route candidates every 500 ms, each one verified | `verifier.c` |
+| `supervisor` black-box writer | trusted | root | (supervisor) | 11 | saves the flight recorder to disk after an e-stop | `supervisor.c` |
+| `verifier` AI thread | trusted code, untrusted input | root | (verifier) | 10 | receives AI proposals, checks the message, then the path | `verifier.c` |
+| `ai_planner` | **untrusted** | **1000** | **`prudence_ai_t`** | **10** (capped at 15) | neural network that suggests paths | `qnx/src/ai_planner/ai_planner.c` |
 
-The verifier's AI thread runs at the AI's own priority. A flood of proposals
-therefore only competes with the AI itself, never with the control loop, the
-motor or the sensors.
+Every trusted thread that must keep time runs above 63. On the hardened image,
+`procnto -P16` limits processes without the `PRIORITY` ability to 1 to 15, so
+the AI cannot get near them even if it tries. The verifier's AI thread runs at
+the AI's own priority. A flood of proposals therefore only competes with the
+AI itself, never with the control loop, the motor or the sensors. Writing a
+black box to disk runs at 11, below all control work.
 
 ## 2. How they talk
 
@@ -50,9 +55,9 @@ to a 0644 object owned by root.
 ```mermaid
 sequenceDiagram
     participant T as timer (TIMER_PRECISE)
-    participant C as verifier control (50)
-    participant M as motor_rm (55)
-    participant IO as rover_io (45)
+    participant C as verifier control (68)
+    participant M as motor_rm (70)
+    participant IO as rover_io (66)
     participant S as simulator
     T->>C: pulse every 10 ms (private channel)
     C->>C: read state and map (seqlock)
@@ -98,8 +103,18 @@ first failure with its value, its limit and where along the path it is.
 
 The trusted A* planner makes up to five route candidates (most efficient, two
 alternatives, shortest, and the route being driven) and puts each one through
-the same `vf_check()`. It switches away from the current route only if a new
-one is at least 7% better, so the rover does not flip between routes.
+the same `vf_check()`. Of those that pass, it drives the one with the lowest
+score:
+
+```
+score = Wh x (1 + risk) x wear factor + 0.04 Wh/m x length
+```
+
+`Wh` is the forecast energy, `risk` the route's terrain risk, and the wear
+factor grows with sharp gravel when the wheels are already worn. The distance
+term breaks near-ties toward the shorter route. The planner switches away from
+the current route only if a new one scores at least 7% better, so the rover
+does not flip between routes.
 
 ## 5. What happens when something fails
 
@@ -117,6 +132,12 @@ one is at least 7% better, so the rover does not flip between routes.
 | wheels slip (> 60% for 0.7 s) | `verifier` slip monitor | 0.7 s | stop, mark a keep-out zone, back out 2 m along its own tracks |
 | wheels sink (> 0.08 m) | `verifier` sinkage monitor (rover height against the mapped ground, 10 Hz) | as it happens | the same |
 | no safe path for 6 s | `verifier` | 6 s | back up 4 m along its tracks and look again (twice per goal), then hold |
+| AI raises a thread above its priority | `supervisor` priority firewall (every 20 ms, `DCMD_PROC_TIDSTATUS`) | 20 ms | AI killed, black box saved, restarted after a 3 s quarantine. On the hardened image the kernel caps it at 15 first |
+| AI uses more than 80% of a CPU for 2 s | `supervisor` CPU budget (`clock_getcpuclockid()`) | 2 s | the same |
+| AI tries to open the motor, fork or `setuid(0)` | kernel: secpol (no `channel_connect` to `motor_rm`, no `spawn` or `setuid` abilities) | at once | `EPERM`; logged |
+| a model file is unsigned or altered | `supervisor` (ECDSA P-256, `qcrypto`) | at load | refused; the running model stays |
+| a signed model drives badly | `supervisor` probation (first 20 AI verdicts) | 20 paths | rolled back to the previous model |
+| someone starts a binary that is not in the signed partition | kernel path trust (`procnto -qt`) | at `exec` | refused: `untrusted_exec` |
 
 ## 6. Planning details
 
@@ -152,3 +173,73 @@ that the C network gives the same output as PyTorch.
 It is right most of the time and wrong some of the time: 74.7% of its paths
 pass the verifier on worlds it has never seen. The remaining paths are where
 the verifier and the A* fallback earn their place.
+
+## 8. Hardening: what the kernel enforces
+
+On the hardened image (`scripts/vm_build.sh` options in the
+[README](../README.md#4-build-the-qnx-processes-and-the-vm-image)), the rules
+above no longer depend only on PRUDENCE's own code.
+
+* **Security policy.** Every process runs in its own secpol type. The
+  supervisor starts each child with `secpol_posix_spawnattr_settypeid()`, and
+  the AI also gets uid 1000 through `posix_spawnattr_setcred()`. The policy
+  (`qnx/image/prudence.secpol`) lists what each type may do: which channels
+  it may connect to, which paths it may attach, which abilities it has. The
+  AI type has `nonroot`, `prot_exec` and `map_fixed`, and may connect only to
+  the system logger, the supervisor and the verifier. Its `open()` on
+  `/dev/rover/motor` fails in the kernel before `motor_rm` sees it.
+* **How the policy was made.** An image built with `--secpol=open` runs
+  `secpolgenerate`, which records every permission the system uses.
+  `scripts/vm_secpol_harvest.sh` copies the result off, the PRUDENCE rules
+  were written by hand from it, and `scripts/secpol_merge.py` combines them
+  with the system's rules into `qnx/image/policy.secpol`. The PRUDENCE types
+  are declared `restricted`, so learning mode cannot grant them anything new.
+  This mattered: in an early test with an unrestricted type, open mode gave
+  the AI every ability. It called `setuid(0)`, and its CPU hog froze the VM.
+* **Signed, read-only system partition.** The binaries live in `/system`, a
+  QNX Trusted Disk partition signed at build time. `procnto -qt` (path trust)
+  only lets restricted types run code from trusted paths. A copy of the
+  supervisor in `/data` cannot start: `on: Operation not permitted`.
+* **Priority cap.** `procnto -P16`: without the `PRIORITY` ability, a process
+  can use priorities 1 to 15 only. The supervisor's firewall is the second
+  line: it kills an AI thread that is above 10 at all.
+
+## 9. AI model updates
+
+The AI's weights can be replaced while the rover runs, as a model update from
+the ground would be.
+
+1. `qnx/tools/mkmodel` writes a model file (`.pmdl`), and
+   `scripts/model_sign.sh` signs it (ECDSA P-256 over SHA-256). The private
+   key never leaves the build machine. The public key is compiled into the
+   supervisor.
+2. `modelctl load FILE` asks the supervisor to load it. The supervisor checks
+   the signature with `qcrypto`, publishes the weights read-only in shared
+   memory, and the AI picks them up.
+3. The new model is on probation for its first 20 AI paths. If the verifier
+   rejects more than the normal rate plus 20 points (at least 35%), the
+   supervisor rolls back to the previous model on its own.
+4. `modelctl rollback` and `modelctl status` are there for the operator.
+
+A model can make the AI worse, but never unsafe: every path it proposes
+still goes through `vf_check()`.
+
+## 10. Evidence: black box, telemetry, trace, logs
+
+* **Black box.** The verifier writes one record per control cycle (pose,
+  tilt, measured and commanded speed, slip, battery, AI verdict counts,
+  navigation state, path source, period error) into the shared ring
+  `/prudence_blackbox`
+  (1024 records, 10.24 s). After an e-stop, a crash or a kill, the supervisor
+  saves it to `/data/prudence/blackbox/bb_NNNN.pbb` (the newest 20 are kept).
+  `bbdump -s` prints a summary, and `bbdump` without `-s` prints CSV.
+* **Telemetry.** `rover_io` serves `/dev/rover/status` as a resource manager
+  with `ionotify` support. `roverwatch` blocks in `select()` until values
+  change. Any user can read it, and none can write.
+* **Trace.** PRUDENCE inserts `TraceEvent()` user events: control tick begin
+  and end, AI proposal and verdict, AI inference, planning, motor command,
+  e-stop. `scripts/qnx_trace.sh` records them with `tracelogger`, together
+  with every kernel event. The resulting `.kev` file opens in the Momentics
+  System Profiler. The script also draws a timeline (`scripts/trace_timeline.py`).
+* **Logs.** Each process writes to its own `slog2` buffer (`slog2info -b
+  supervisor`), so the logs survive a crash of the process that wrote them.

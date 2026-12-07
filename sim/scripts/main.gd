@@ -96,6 +96,7 @@ var rocks
 var rover
 var sensor
 var overlay
+var _env: Environment
 var hud
 var link
 var cam
@@ -189,7 +190,9 @@ func _ready() -> void:
     cam.far = 1500.0
     add_child(cam)
     cam.make_current()
-    cam.top_down = top_view
+    if top_view:
+        cam.top_down = true
+    hud.set_view_name(cam.view_name())
     power = PowerScript.new()
 
     _new_world(world_seed)
@@ -230,6 +233,20 @@ func _parse_args() -> void:
             "hud": arg_hud = kv[1]
 
 
+# Far and high views: wider lines and thinner dust haze, so the routes stay
+# readable from the top view as from close up.
+func _view_aids() -> void:
+    if cam == null or rover == null:
+        return
+    var d: float = cam.global_position.distance_to(rover.global_position)
+    var k := clampf(d / 9.0, 1.0, 6.0)   # 1 at the normal 9 m view distance
+    overlay.set_line_scale(k)
+    var h: float = cam.global_position.y - rover.global_position.y
+    var f := clampf((h - 6.0) / 14.0, 0.0, 1.0)
+    _env.fog_density = lerpf(0.0042, 0.0010, f)
+    _env.fog_height_density = lerpf(0.04, 0.0, f)
+
+
 # The window is 1600 x 900; on a smaller screen it would open partly off
 # screen and cut the HUD. Shrink it to the usable screen area (16:9 kept).
 # Screenshot runs keep the full size, so saved images match.
@@ -260,6 +277,7 @@ func _build_environment() -> void:
     var sky := Sky.new()
     sky.sky_material = sky_mat
     var env := Environment.new()
+    _env = env
     env.background_mode = Environment.BG_SKY
     env.sky = sky
     env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
@@ -523,8 +541,9 @@ func _unhandled_input(event: InputEvent) -> void:
                 hud.log_event(0, "run restarted")
             KEY_C:
                 cam.top_down = not cam.top_down
+                hud.set_view_name(cam.view_name())
             KEY_V:
-                hud.log_event(0, "camera: %s" % cam.cycle_view())
+                hud.set_view_name(cam.cycle_view(-1 if event.shift_pressed else 1))
             KEY_P:
                 points_visible = not points_visible
                 overlay.set_points_visible(points_visible)
@@ -687,6 +706,7 @@ func _process(delta: float) -> void:
     if _hud_t >= 0.1:
         _hud_t = 0.0
         _update_hud()
+    _view_aids()
 
     var elapsed := _elapsed()
     if scenario == "demo":
