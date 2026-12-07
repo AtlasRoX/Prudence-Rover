@@ -31,6 +31,28 @@ uint8_t em_class_at(const elevmap_t *m, float x, float y)
 
 uint32_t em_insert(elevmap_t *m, const float *xyz, uint32_t n, em_box_t *touched)
 {
+    return em_insert_labelled(m, xyz, NULL, NULL, n, touched);
+}
+
+static void vote(elevmap_t *m, int i, uint8_t t, uint8_t c)
+{
+    if (t == EM_MAT_UNKNOWN || t >= EM_MAT_N)
+        return;
+    uint16_t *w = m->mat_w[i];
+    unsigned add = 1u + c / 32u;                 /* 1..8: confident labels count more */
+    if (w[t] + add > 60000u)
+        for (int k = 0; k < EM_MAT_N; k++)       /* keep proportions, free headroom */
+            w[k] /= 2;
+    w[t] = (uint16_t)(w[t] + add);
+    if (m->mat_n[i] < 60000u) {
+        m->mat_n[i]++;
+        m->mat_csum[i] += c;
+    }
+}
+
+uint32_t em_insert_labelled(elevmap_t *m, const float *xyz, const uint8_t *mat,
+                            const uint8_t *conf, uint32_t n, em_box_t *touched)
+{
     em_box_t b = { EM_N, EM_N, -1, -1 };
     uint32_t used = 0;
     for (uint32_t k = 0; k < n; k++) {
@@ -51,6 +73,8 @@ uint32_t em_insert(elevmap_t *m, const float *xyz, uint32_t n, em_box_t *touched
             m->hits[i]++;
             m->z_sum[i] += z;
         }
+        if (mat)
+            vote(m, i, mat[k], conf ? conf[k] : 128);
         int ix = i % EM_N, iy = i / EM_N;
         if (ix < b.x0) b.x0 = ix;
         if (iy < b.y0) b.y0 = iy;
@@ -68,9 +92,32 @@ static float mean_at(const elevmap_t *m, int i)
     return m->z_sum[i] / (float)m->hits[i];
 }
 
+/* Majority material and how sure we are: share of the winning votes times
+ * the classifier's mean confidence. */
+static void classify_material(elevmap_t *m, int i)
+{
+    const uint16_t *w = m->mat_w[i];
+    uint32_t total = 0, best = 0;
+    int bk = EM_MAT_UNKNOWN;
+    for (int k = 1; k < EM_MAT_N; k++) {
+        total += w[k];
+        if (w[k] > best) { best = w[k]; bk = k; }
+    }
+    if (total == 0 || m->mat_n[i] == 0) {
+        m->mat[i] = EM_MAT_UNKNOWN;
+        m->mat_conf[i] = 0;
+        return;
+    }
+    float share = (float)best / (float)total;
+    float mean = (float)m->mat_csum[i] / (float)m->mat_n[i] / 255.0f;
+    m->mat[i] = (uint8_t)bk;
+    m->mat_conf[i] = (uint8_t)(255.0f * share * mean + 0.5f);
+}
+
 static uint8_t classify_cell(elevmap_t *m, int ix, int iy)
 {
     int i = iy * EM_N + ix;
+    classify_material(m, i);
     if (m->hits[i] == 0) {
         m->slope_deg[i] = 0.0f;
         return EM_UNKNOWN;

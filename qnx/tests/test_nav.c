@@ -17,7 +17,7 @@ static as_pt_t path[512];
 
 static as_params_t params(void)
 {
-    as_params_t p = { cls, -32.0f, -32.0f, 0.25f, 0.6f, 0.9f, 4.0f, 1.3f, 4 };
+    as_params_t p = { cls, -32.0f, -32.0f, 0.25f, 0.6f, 0.9f, 4.0f, 1.3f, 4, NULL };
     return p;
 }
 
@@ -117,6 +117,69 @@ static void test_unknown_is_costlier(void)
     CHECK(r.result == AS_OK && fabsf(r.length_m - 10.0f) < 0.3f, "free row path, length %.2f", r.length_m);
 }
 
+/* Open ground at an angle: an 8-direction grid path would be 11.66 m of
+ * zigzag; the any-angle path is the straight 10.77 m line. */
+static void test_any_angle(void)
+{
+    fill(EM_FREE);
+    as_params_t p = params();
+    as_report_t r = as_plan(&p, 0, 0, 10, 4, path, 512);
+    CHECK(r.result == AS_OK, "result %d", r.result);
+    CHECK(r.length_m < 10.77f + 0.15f, "not straight: length %.2f (line 10.77)", r.length_m);
+    float worst = 0;
+    for (int i = 0; i < r.n; i++)   /* distance from the line y = 0.4 x */
+        worst = fmaxf(worst, fabsf(path[i].y - 0.4f * path[i].x) / sqrtf(1.16f));
+    CHECK(worst < 0.2f, "path leaves the straight line by %.2f m", worst);
+    for (int i = 1; i < r.n; i++)
+        CHECK(hypotf(path[i].x - path[i - 1].x, path[i].y - path[i - 1].y) <= 1.01f + 0.2f,
+              "points %d-%d more than a stride apart", i - 1, i);
+}
+
+/* Shortcuts never cross a lethal cell: sample every leg densely. */
+static void test_smooth_safe(void)
+{
+    fill(EM_FREE);
+    set_box(5.0f, -3.0f, 5.25f, 3.0f, EM_OBSTACLE);
+    set_box(2.0f, 2.0f, 3.0f, 6.0f, EM_OBSTACLE);
+    set_box(7.0f, -6.0f, 8.0f, -1.5f, EM_STEEP);
+    as_params_t p = params();
+    as_report_t r = as_plan(&p, 0, 0, 10, 0, path, 512);
+    CHECK(r.result == AS_OK, "result %d", r.result);
+    int bad = 0;
+    for (int i = 1; i < r.n; i++)
+        for (float t = 0; t <= 1.0f; t += 0.02f) {
+            float x = path[i - 1].x + t * (path[i].x - path[i - 1].x);
+            float y = path[i - 1].y + t * (path[i].y - path[i - 1].y);
+            if (hypotf(x, y) > 0.3f && as_is_lethal(&p, x, y)) bad++;
+        }
+    CHECK(bad == 0, "%d samples of the path on lethal cells", bad);
+}
+
+/* A costly patch on the straight line: the path still goes around it when
+ * that costs less, smoothing must not cut back across it. */
+static float costmap[EM_N * EM_N];
+static void test_smooth_keeps_cost(void)
+{
+    fill(EM_FREE);
+    for (int i = 0; i < EM_N * EM_N; i++) costmap[i] = 1.0f;
+    for (float y = -1.0f; y <= 1.0f; y += 0.25f)
+        for (float x = 3.0f; x <= 7.0f; x += 0.25f)
+            costmap[(int)((y + 32.0f) / 0.25f) * EM_N + (int)((x + 32.0f) / 0.25f)] = 5.0f;
+    as_params_t p = params();
+    p.cost = costmap;
+    as_report_t r = as_plan(&p, 0, 0, 10, 0, path, 512);
+    CHECK(r.result == AS_OK, "result %d", r.result);
+    int inside = 0;
+    for (int i = 1; i < r.n; i++)
+        for (float t = 0; t <= 1.0f; t += 0.05f) {
+            float x = path[i - 1].x + t * (path[i].x - path[i - 1].x);
+            float y = path[i - 1].y + t * (path[i].y - path[i - 1].y);
+            if (x > 3.25f && x < 6.75f && fabsf(y) < 0.75f) inside++;
+        }
+    CHECK(inside == 0, "%d samples cut across the costly patch", inside);
+    CHECK(r.length_m < 11.5f, "detour around the patch too long: %.2f m", r.length_m);
+}
+
 /* Drive a unicycle along a plan with pure pursuit. */
 static int drive(int n, float x, float y, float yaw, int max_steps, float *final_dist)
 {
@@ -159,6 +222,9 @@ int main(void)
     test_blocked();
     test_escape();
     test_unknown_is_costlier();
+    test_any_angle();
+    test_smooth_safe();
+    test_smooth_keeps_cost();
     test_pursuit();
     if (failures) {
         printf("%d check(s) failed\n", failures);

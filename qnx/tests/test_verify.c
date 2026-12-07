@@ -1,5 +1,6 @@
 /* Host unit tests for trajectory verification. Build and run: make -C qnx test */
 #include "verify.h"
+#include "trav.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -14,10 +15,26 @@ static int failures;
 static elevmap_t map;
 static vf_pt_t p[VF_MAX_PTS];
 
+/* A map of one class, all confidently classified as cohesive soil. */
 static void world(uint8_t cls)
 {
     em_init(&map, 64.0f);
     memset(map.cls, cls, sizeof map.cls);
+    memset(map.mat, EM_MAT_SOIL, sizeof map.mat);
+    memset(map.mat_conf, 255, sizeof map.mat_conf);
+}
+
+static void set_mat(float x0, float y0, float x1, float y1, uint8_t mat, uint8_t conf, float slope)
+{
+    for (float y = y0; y <= y1; y += 0.25f)
+        for (float x = x0; x <= x1; x += 0.25f) {
+            int i = em_index(&map, x, y);
+            if (i >= 0) {
+                map.mat[i] = mat;
+                map.mat_conf[i] = conf;
+                map.slope_deg[i] = slope;
+            }
+        }
 }
 
 static void set_box(float x0, float y0, float x1, float y1, uint8_t c, float slope)
@@ -99,9 +116,14 @@ static void test_unknown(void)
     set_box(3.0f, -0.5f, 3.5f, 0.5f, EM_UNKNOWN, 0);
     expect(line(10, 0.5f, 0.5f), VF_UNKNOWN, "unknown 3 m ahead");
 
+    /* Right under the rover nothing is seen; the Hazcams cover the ground
+     * from ~0.6 m, so only the 0.9 m around the rover may be unknown. */
+    world(EM_FREE);
+    set_box(-0.25f, -0.25f, 0.25f, 0.25f, EM_UNKNOWN, 0);
+    expect(line(10, 0.5f, 0.5f), VF_OK, "unknown under the rover");
     world(EM_FREE);
     set_box(1.0f, -0.5f, 1.5f, 0.5f, EM_UNKNOWN, 0);
-    expect(line(10, 0.5f, 0.5f), VF_OK, "unknown in the 2 m blind spot");
+    expect(line(10, 0.5f, 0.5f), VF_UNKNOWN, "unknown 1 m ahead (Hazcams should see it)");
 
     world(EM_FREE);
     set_box(8.0f, -0.5f, 9.0f, 0.5f, EM_UNKNOWN, 0);
@@ -133,6 +155,55 @@ static void test_tilt(void)
     world(EM_FREE);
     set_box(4.0f, -0.5f, 4.5f, 0.5f, EM_FREE, 22.0f);
     expect(line(10, 0.5f, 0.5f), VF_TILT, "22 deg slope on the path");
+}
+
+/* Terrain type matters: the same slope is fine on bedrock and too slippery
+ * on sand; an unsure classification raises the expected slip and lowers the
+ * speed, and ground with no terrain type at all counts as sand;
+ * keep-out zones are never entered. */
+static void test_terrain(void)
+{
+    world(EM_FREE);
+    set_mat(4.0f, -0.5f, 4.5f, 0.5f, EM_MAT_SAND, 255, 10.0f);
+    expect(line(10, 0.5f, 0.3f), VF_SLIP, "10 deg of loose sand");
+
+    world(EM_FREE);
+    set_mat(4.0f, -0.5f, 4.5f, 0.5f, EM_MAT_SOIL, 255, 10.0f);
+    expect(line(10, 0.5f, 0.3f), VF_OK, "10 deg of cohesive soil");
+
+    world(EM_FREE);
+    set_mat(4.0f, -0.5f, 4.5f, 0.5f, EM_MAT_BEDROCK, 255, 22.0f);
+    expect(line(10, 0.5f, 0.35f), VF_OK, "22 deg of bedrock, slowly");
+    expect(line(10, 0.5f, 0.5f), VF_TERRAIN_SPEED, "22 deg of bedrock, too fast");
+
+    world(EM_FREE);
+    set_mat(4.0f, -0.5f, 4.5f, 0.5f, EM_MAT_UNKNOWN, 0, 10.0f);  /* no label: treated as sand */
+    expect(line(10, 0.5f, 0.25f), VF_SLIP, "10 deg, terrain type unknown");
+    /* Unsure soil: expected slip with a sand risk, so a gentle slope is fine
+     * (slowly), a steeper one is not. */
+    set_mat(4.0f, -0.5f, 4.5f, 0.5f, EM_MAT_SOIL, 80, 10.0f);
+    expect(line(10, 0.5f, 0.25f), VF_OK, "10 deg, probably soil (unsure)");
+    set_mat(4.0f, -0.5f, 4.5f, 0.5f, EM_MAT_SOIL, 80, 16.0f);
+    expect(line(10, 0.5f, 0.25f), VF_SLIP, "16 deg, probably soil (unsure)");
+    set_mat(4.0f, -0.5f, 4.5f, 0.5f, EM_MAT_SOIL, 80, 0.0f);
+    expect(line(10, 0.5f, 0.5f), VF_TERRAIN_SPEED, "flat, terrain type unsure, full speed");
+    expect(line(10, 0.5f, 0.25f), VF_OK, "flat, terrain type unsure, slow");
+
+    /* The map-aware speed profile keeps to the caps on its own. */
+    world(EM_FREE);
+    set_mat(3.0f, -0.5f, 6.0f, 0.5f, EM_MAT_GRAVEL, 255, 0.0f);
+    int n = line(10, 0.5f, 0.0f);
+    vf_limits_t L = vf_default_limits();
+    vf_speed_profile_map(&L, &map, p, n, 0.6f, 0.0f);
+    vf_result_t r = vf_check(&L, &map, p, n, 0.0f, 0.0f);
+    CHECK(r.reason == VF_OK, "profiled across gravel: %s (%.2f > %.2f)", vf_reason_name(r.reason), r.value, r.limit);
+
+    static uint8_t keep[EM_N * EM_N];
+    keep[em_index(&map, 6.0f, 0.0f)] = 1;
+    L.keepout = keep;
+    r = vf_check(&L, &map, p, n, 0.0f, 0.0f);
+    CHECK(r.reason == VF_KEEPOUT && fabsf(r.at_m - 6.0f) < 0.3f, "keep-out cell at 6 m: %s at %.1f",
+          vf_reason_name(r.reason), r.at_m);
 }
 
 static void test_shape_and_dynamics(void)
@@ -202,10 +273,78 @@ static void test_ttc(void)
     CHECK(d < 0, "beyond the horizon must not count (%.2f)", d);
 }
 
+/* Ground heights: z = gx * x everywhere (seen once), then a ridge of height
+ * h across the path at x = 5 under the middle of the body only. */
+static void heights(float gx, float h)
+{
+    for (int i = 0; i < EM_N * EM_N; i++) {
+        float x = map.x0 + (i % EM_N + 0.5f) * map.cell_m;
+        map.hits[i] = 1;
+        map.z_sum[i] = map.z_max[i] = map.z_min[i] = gx * x;
+    }
+    for (float y = -0.2f; y <= 0.21f; y += 0.2f)
+        for (float x = 4.9f; x <= 5.1f; x += 0.1f) {
+            int i = em_index(&map, x, y);
+            map.z_max[i] = map.z_sum[i] = map.z_min[i] + h;
+        }
+}
+
+static void test_belly(void)
+{
+    world(EM_FREE);
+    heights(0.0f, 0.0f);
+    expect(line(10, 0.5f, 0.5f), VF_OK, "flat, heights known");
+    heights(0.1f, 0.0f);
+    expect(line(10, 0.5f, 0.5f), VF_OK, "even 6 deg ramp: no belly strike");
+    heights(0.0f, 0.30f);
+    expect(line(10, 0.5f, 0.5f), VF_OK, "0.30 m ridge between the wheels: clears the belly");
+    heights(0.0f, 0.45f);
+    expect(line(10, 0.5f, 0.5f), VF_BELLY, "0.45 m ridge between the wheels: belly");
+    heights(0.1f, 0.45f);
+    expect(line(10, 0.5f, 0.5f), VF_BELLY, "0.45 m ridge on a ramp: belly");
+    world(EM_FREE);                       /* heights unknown: no check */
+    expect(line(10, 0.5f, 0.5f), VF_OK, "no height data");
+}
+
+/* Sand ripples and range noise (+-4 cm per 0.25 m cell) on a 5 deg ramp:
+ * the cell's own slope reads steep enough to forbid sand, the body's does
+ * not; a real 15 deg slope stays 15 deg. */
+static void test_body_slope(void)
+{
+    world(EM_FREE);
+    uint32_t seed = 12345;
+    for (int i = 0; i < EM_N * EM_N; i++) {
+        float x = map.x0 + (i % EM_N + 0.5f) * map.cell_m;
+        seed = seed * 1103515245u + 12345u;
+        float noise = 0.04f * ((float)((seed >> 16) & 0x7fff) / 16383.5f - 1.0f);
+        map.hits[i] = 1;
+        map.z_sum[i] = map.z_min[i] = map.z_max[i] = tanf(5.0f * 0.0174533f) * x + noise;
+        map.slope_deg[i] = 12.0f;
+        map.mat[i] = EM_MAT_SAND;
+        map.mat_conf[i] = 255;
+    }
+    int i = em_index(&map, 5.0f, 0.0f);
+    float b = tv_body_slope(&map, i);
+    CHECK(fabsf(b - 5.0f) < 2.0f, "noisy 5 deg ramp: body slope %.1f, want ~5", b);
+    CHECK(!tv_cell(&map, i).lethal, "noisy 5 deg sand ramp is drivable");
+    for (int k = 0; k < EM_N * EM_N; k++) {
+        float x = map.x0 + (k % EM_N + 0.5f) * map.cell_m;
+        map.z_sum[k] = map.z_min[k] = map.z_max[k] = tanf(15.0f * 0.0174533f) * x;
+        map.slope_deg[k] = 15.0f;
+    }
+    b = tv_body_slope(&map, i);
+    CHECK(fabsf(b - 15.0f) < 0.5f, "15 deg slope: body slope %.1f, want 15", b);
+    CHECK(tv_cell(&map, i).lethal, "15 deg sand slope stays lethal");
+    world(EM_FREE);
+}
+
 int main(void)
 {
+    test_body_slope();
+    test_belly();
     test_clean_and_clearance();
     test_near_start_floor();
+    test_terrain();
     test_unknown();
     test_tilt();
     test_shape_and_dynamics();

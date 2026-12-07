@@ -36,6 +36,11 @@ static float flat_with_rock(float x, float y)
     /* 0.4 m high box rock, 0.6 m square, centred at (3, 3) */
     return (fabsf(x - 3.0f) < 0.3f && fabsf(y - 3.0f) < 0.3f) ? 0.4f : 0.0f;
 }
+static float flat_with_pebble(float x, float y)
+{
+    /* 0.15 m high stone: the rocker-bogie climbs it (limit 0.30 m) */
+    return (fabsf(x - 3.0f) < 0.2f && fabsf(y - 3.0f) < 0.2f) ? 0.15f : 0.0f;
+}
 static float slope_11deg(float x, float y) { (void)y; return 0.2f * x; }
 static float slope_31deg(float x, float y) { (void)y; return 0.6f * x; }
 
@@ -54,11 +59,20 @@ static void test_rock_on_flat(void)
     insert_all(sample(-5, -5, 8, 8, 0.05f, flat_with_rock, 0));
 
     CHECK(em_class_at(&map, 3.0f, 3.0f) == EM_OBSTACLE, "rock centre is %d", em_class_at(&map, 3.0f, 3.0f));
-    CHECK(em_class_at(&map, 3.3f, 3.0f) == EM_OBSTACLE, "rock edge is %d", em_class_at(&map, 3.3f, 3.0f));
+    uint8_t edge = em_class_at(&map, 3.3f, 3.0f);   /* partly on the rock: a step or a steep flank */
+    CHECK(edge == EM_OBSTACLE || edge == EM_STEEP, "rock edge is %d", edge);
     CHECK(em_class_at(&map, 0.0f, 0.0f) == EM_FREE, "flat ground is %d", em_class_at(&map, 0.0f, 0.0f));
     CHECK(em_class_at(&map, 4.5f, 3.0f) == EM_FREE, "ground 1.5 m from rock is %d", em_class_at(&map, 4.5f, 3.0f));
     CHECK(em_class_at(&map, 20.0f, 20.0f) == EM_UNKNOWN, "unseen cell is %d", em_class_at(&map, 20.0f, 20.0f));
     CHECK(em_class_at(&map, 40.0f, 0.0f) == EM_OBSTACLE, "outside the map must be an obstacle");
+}
+
+static void test_climbable_stone(void)
+{
+    em_init(&map, 64.0f);
+    insert_all(sample(-5, -5, 8, 8, 0.05f, flat_with_pebble, 0));
+    uint8_t c = em_class_at(&map, 3.0f, 3.0f);
+    CHECK(c != EM_OBSTACLE, "0.15 m stone is an obstacle (%d), but the wheels climb it", c);
 }
 
 static void test_slopes(void)
@@ -98,9 +112,42 @@ static void test_tile(void)
     CHECK(known > 2500 && obst > 4 && obst < 40, "stats known %u obstacle %u", known, obst);
 }
 
+/* Terrain labels: the majority wins, and disagreement or low classifier
+ * confidence lowers the cell's confidence. */
+static void test_material(void)
+{
+    static float xyz[3 * 40];
+    static uint8_t mat[40], conf[40];
+    em_init(&map, 64.0f);
+    for (int k = 0; k < 40; k++) {
+        xyz[3 * k] = 1.1f;
+        xyz[3 * k + 1] = 1.1f;
+        xyz[3 * k + 2] = 0.0f;
+        mat[k] = EM_MAT_SAND;
+        conf[k] = 230;
+    }
+    em_box_t box;
+    em_insert_labelled(&map, xyz, mat, conf, 20, &box);
+    em_classify(&map, box);
+    int i = em_index(&map, 1.1f, 1.1f);
+    CHECK(map.mat[i] == EM_MAT_SAND && map.mat_conf[i] > 200, "sand: mat %d conf %d", map.mat[i], map.mat_conf[i]);
+
+    for (int k = 20; k < 40; k++)
+        mat[k] = EM_MAT_SOIL, conf[k] = 120;          /* fewer, less sure, disagreeing votes */
+    em_insert_labelled(&map, xyz + 60, mat + 20, conf + 20, 20, &box);
+    em_classify(&map, box);
+    CHECK(map.mat[i] == EM_MAT_SAND, "confident votes win: mat %d", map.mat[i]);
+    CHECK(map.mat_conf[i] < 150, "disagreement lowers confidence: %d", map.mat_conf[i]);
+
+    i = em_index(&map, 5.0f, 5.0f);
+    CHECK(map.mat[i] == EM_MAT_UNKNOWN && map.mat_conf[i] == 0, "unseen cell: mat %d", map.mat[i]);
+}
+
 int main(void)
 {
+    test_material();
     test_rock_on_flat();
+    test_climbable_stone();
     test_slopes();
     test_bad_input();
     test_tile();

@@ -5,8 +5,12 @@
  * for inference (QNX, ai_planner), so both see exactly the same numbers.
  *
  * Input: an egocentric grid in front of the rover, rotated to its heading,
- * AF_ROWS x AF_COLS cells of AF_RES metres, two channels (blocked fraction,
- * unknown fraction), then the goal direction and distance.
+ * AF_ROWS x AF_COLS cells of AF_RES metres, three channels (blocked
+ * fraction, unknown fraction, terrain risk), then the goal direction and
+ * distance. Blocked includes ground that is too steep or too slippery for its
+ * terrain type (lib/trav.c); risk is the mean traversability risk (0..1) of
+ * the known, drivable part of the cell, so the network can learn to prefer
+ * bedrock over sand and confident over uncertain terrain.
  * Output: AF_NWP waypoints in the rover frame, every AF_WP_STEP metres
  * along the path, divided by AF_OUT_SCALE.
  */
@@ -22,12 +26,12 @@
 #define AF_RES       0.5f
 #define AF_BACK_M    2.0f
 #define AF_NGOAL     4
-#define AF_NIN       (2 * AF_ROWS * AF_COLS + AF_NGOAL)
+#define AF_NCH       3       /* blocked, unknown, risk     */
+#define AF_NIN       (AF_NCH * AF_ROWS * AF_COLS + AF_NGOAL)
 #define AF_NWP       8
 #define AF_WP_STEP   0.75f   /* 8 x 0.75 = 6 m of path     */
 #define AF_NOUT      (2 * AF_NWP)
 #define AF_OUT_SCALE 6.0f
-#define AF_TILT_DEG  20.0f   /* same as the verifier's tilt limit */
 
 /* Fill out[AF_NIN] from the map, the rover pose and the goal (world frame). */
 void af_features(const elevmap_t *m, float rx, float ry, float yaw, float gx, float gy, float *out);

@@ -1,4 +1,5 @@
 #include "aifeat.h"
+#include "trav.h"
 
 #include <math.h>
 
@@ -38,7 +39,8 @@ void af_features(const elevmap_t *m, float rx, float ry, float yaw, float gx, fl
         for (int c = 0; c < AF_COLS; c++) {
             float lx = -AF_BACK_M + (r + 0.5f) * AF_RES;
             float ly = (AF_COLS / 2 - c - 0.5f) * AF_RES;   /* column 0 is the left edge */
-            int blocked = 0, unknown = 0;
+            int blocked = 0, unknown = 0, known = 0;
+            float risk = 0.0f;
             for (int a = 0; a < 2; a++)
                 for (int b = 0; b < 2; b++) {
                     float wx, wy;
@@ -46,16 +48,21 @@ void af_features(const elevmap_t *m, float rx, float ry, float yaw, float gx, fl
                     int i = em_index(m, wx, wy);
                     if (i < 0) { blocked++; continue; }
                     uint8_t k = m->cls[i];
-                    if (k == EM_UNKNOWN) unknown++;
-                    else if (k == EM_OBSTACLE || k == EM_STEEP || m->slope_deg[i] > AF_TILT_DEG) blocked++;
+                    if (k == EM_UNKNOWN) { unknown++; continue; }
+                    if (k == EM_OBSTACLE || k == EM_STEEP) { blocked++; continue; }
+                    tv_cell_t t = tv_cell(m, i);
+                    if (t.lethal) { blocked++; continue; }
+                    risk += fminf(t.risk, 1.0f);
+                    known++;
                 }
             out[r * AF_COLS + c] = blocked * 0.25f;
             out[plane + r * AF_COLS + c] = unknown * 0.25f;
+            out[2 * plane + r * AF_COLS + c] = known ? risk / (float)known : 0.0f;
         }
     }
     float dx = gx - rx, dy = gy - ry, c = cosf(yaw), s = sinf(yaw);
     float lx = c * dx + s * dy, ly = -s * dx + c * dy, d = hypotf(lx, ly);
-    float *g = out + 2 * plane;
+    float *g = out + AF_NCH * plane;
     g[0] = d > 1e-3f ? lx / d : 1.0f;
     g[1] = d > 1e-3f ? ly / d : 0.0f;
     g[2] = fminf(d, 20.0f) / 20.0f;

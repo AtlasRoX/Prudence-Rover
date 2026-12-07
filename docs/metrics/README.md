@@ -1,4 +1,4 @@
-# PRUDENCE metrics (D6)
+# PRUDENCE metrics
 
 All numbers come from QNX SDP 8.0 running in a QEMU/KVM virtual machine
 (2 vCPUs, 1 GB) nested inside WSL2 on a Windows 11 laptop, with the Godot
@@ -101,3 +101,68 @@ The soak was run three times. Each earlier run found a real problem:
 
 Run 1 also found that the sim could put a goal on a crater rim. The first
 goal now needs room around it and flat ground, like the chained goals.
+
+## 3. Scenario suite: route quality, terrain and energy
+
+`scripts/scenarios.ps1` drives one run per terrain scenario (seed 101; one
+seed each, so read single numbers as examples, not averages). Per-run
+results are in `scenarios.csv`. *Path* is the distance driven; *straight* is
+the straight line from start to goal. A detour is often the right choice:
+around a sand field, a dune or a crater.
+
+| scenario   | reached | time s | path / straight m | Wh   | events |
+|------------|--------:|-------:|------------------:|-----:|--------|
+| flat       | yes | 50.7  | 23.2 / 23.6 | 1.52 | |
+| rocky      | yes | 80.8  | 25.9 / 25.2 | 2.39 | |
+| sand       | yes | 159.6 | 47.7 / 20.8 | 5.05 | drove around the sand field |
+| dunes      | yes | 127.2 | 43.6 / 19.9 | 4.66 | |
+| narrow     | yes | 52.6  | 23.1 / 23.6 | 1.58 | |
+| boulders   | yes | 72.0  | 28.0 / 25.2 | 2.20 | |
+| crater     | yes | 66.0  | 25.3 / 25.2 | 2.07 | |
+| mixed      | yes | 115.0 | 37.2 / 25.2 | 3.50 | 1 sinkage stop on crusted sand, backed out |
+| hidden     | yes | 112.6 | 45.8 / 19.9 | 3.45 | |
+| lowconf    | yes | 115.4 | 27.6 / 21.1 | 3.36 | |
+| slip       | yes | 117.9 | 34.4 / 19.9 | 3.40 | 1 slip stop, 1 sinkage stop |
+| percept    | yes | 87.3  | 29.4 / 21.1 | 3.07 | |
+| multi      | yes | 131.4 | 50.9 / 23.3 | 4.10 | |
+| impossible | refused (correct) | - | 53.1 / 21.0 | 5.23 | goal on a ledge-ringed mesa: searched, 2 retraces, then refused |
+| lowpower   | yes | 125.1 | 25.6 / 24.5 | 7.53 | 1 low-power stop, then drove on |
+
+15 of 15 runs succeeded. There were 0 collisions and 0 embeddings.
+Before the fixes below, sand failed, and dunes took 214.6 s instead of 127.2 s.
+
+Shortest possible route. `aigen oracle` runs the verifier's own planner on the
+true world (perfect knowledge). For sand 101 the best safe route is 44.4 m;
+the rover drove 47.7 m. For dunes 101 the oracle finds 52.7 m. The rover
+drove 43.6 m. It was shorter because the oracle still uses each 0.25 m cell's
+own slope, which the rover's planner no longer does (see the fixes below).
+
+### What the suite found, and the fixes
+
+| problem seen | cause | fix |
+|--------------|-------|-----|
+| Zig-zag paths | 8-way A* grid | any-angle smoothing: a shortcut is taken only if it crosses no blocked cell and costs no more than the grid path (unit-tested) |
+| Route flip-flop, AI detours | each replan picked a new best route; AI paths were accepted if merely safe | the route being driven is a candidate, and a new one must be 7% better; an AI path drives only if it stays within 1 m of the planned route and is at most 12% longer |
+| Energy-blind routes | cost was risk only | cell cost = risk x energy per metre for its terrain and slope (sand costs more than soil) |
+| Wandering in dunes | the rover could not know what lies behind a crest | orbital prior: a 1 m terrain map from the simulated orbiter guides the planner through unseen ground (never the verifier) |
+| Sand route blocked by "slip 0.48" | slope measured over 0.75 m picked up ripples and range noise | tilt and slip use the slope of a plane fitted under the rover's footprint (5 x 5 cells, ~1.25 m), never steeper than the cell's own slope |
+| Embedded in crusted sand | crust breaks with little slip, so the slip and dig-in monitors did not trip | sinkage monitor: the rover's height against the mapped ground around it; it stops at 0.08 m (the simulator embeds at 0.12 m) and backs out |
+| Spinning in place by a rock | clearance guard stopped the rover but gave it no way out | steer-out: turn toward the heading that gains clearance, creep out |
+
+## 4. Neural planner (AI) acceptance
+
+The AI is a 964-256-128-16 MLP trained by behaviour cloning of the planner,
+plus DAgger (220 000 samples). It was retrained after the planner changes
+above. The tables count how many AI paths the verifier accepts on cases it
+has not seen in training. A rejected path is never driven: the verified A*
+route is driven instead.
+
+The previous AI's figures were measured with the planner of that time.
+
+| test set                         | new AI | previous AI | expert planner | straight line |
+|----------------------------------|-------:|------------:|---------------:|--------------:|
+| 140 held-out simulator worlds    | 74.7% | 68.2% | 78.8% | 45.2% |
+| 2000 synthetic worlds            | 69.8% | 64.5% | 80.7% | 51.1% |
+
+The AI is still below the expert. That is the reason for the design: the
+AI proposes, and the verifier decides.

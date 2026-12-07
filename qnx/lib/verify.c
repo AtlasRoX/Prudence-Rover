@@ -1,15 +1,20 @@
 #include "verify.h"
 
 #include <math.h>
+#include <stddef.h>
+
+#include "trav.h"
 
 #define SAMPLE_M 0.1f
 #define RAD2DEG  57.29577951308232f
 #define NEAR_FLOOR_MARGIN_M 0.08f /* hard floor: body_r_m + this, even near the start */
 #define NEAR_ESCAPE_M       0.5f  /* from below the floor, get back to it within this */
+#define TERRAIN_FREE_M      0.6f  /* tilt/slip checks start this far along the path */
 
 static const char *NAMES[VF_REASON_COUNT] = {
     "OK", "MALFORMED", "START FAR", "SEGMENT LONG", "TOO LONG", "OUTSIDE MAP",
-    "CLEARANCE", "UNKNOWN TERRAIN", "TILT", "CURVATURE", "SPEED", "ACCEL", "LATERAL ACCEL"
+    "CLEARANCE", "UNKNOWN TERRAIN", "TILT", "CURVATURE", "SPEED", "ACCEL", "LATERAL ACCEL",
+    "SLIP", "KEEP-OUT ZONE", "TERRAIN SPEED", "BELLY"
 };
 
 const char *vf_reason_name(int r)
@@ -21,11 +26,12 @@ vf_limits_t vf_default_limits(void)
 {
     vf_limits_t L = {
         .lethal_r_m = 0.75f, .body_r_m = 0.62f,
-        .dead_zone_m = 2.0f, .known_horizon_m = 5.0f,
-        .max_tilt_deg = 20.0f, .max_curv = 3.5f,
+        .dead_zone_m = 0.9f, .known_horizon_m = 5.0f,  /* Hazcams see from ~0.6 m */
+        .max_tilt_deg = 25.0f, .max_curv = 3.5f,
         .v_max = 0.8f, .a_max = 0.8f, .a_lat_max = 0.6f,
         .max_len_m = 40.0f, .max_start_off_m = 1.0f,
         .max_seg_m = 2.0f, .min_seg_m = 0.05f,
+        .belly_h_m = 0.48f, .belly_margin_m = 0.10f,   /* rocker-bogie: 0.48 m under the body */
     };
     return L;
 }
@@ -103,6 +109,72 @@ float vf_clearance(const elevmap_t *m, float x, float y, float cap)
     return best;
 }
 
+/* High-centring: a rocker-bogie keeps its body BELLY_H above the plane its
+ * wheels stand on. Every rock in the obstacle layer is already one the
+ * wheels cannot climb; what that layer misses is ground that is fine for
+ * each wheel but too high between them: a ridge or a mound the rover
+ * straddles, a climbable rock in a dip. Fit the wheel plane to the mean
+ * heights under the six wheels, then compare the highest point under the
+ * chassis with it. Returns the ground's rise into the margin above the
+ * plane (m), or a negative value; unknown cells are skipped, and fewer than
+ * four known wheel cells means no check (nothing to fit). */
+#define BELLY_WHEEL_X 0.45f   /* front/rear wheels from the centre */
+#define BELLY_WHEEL_Y 0.48f
+#define BELLY_BODY_X  0.55f   /* chassis footprint, half sizes */
+#define BELLY_BODY_Y  0.36f
+static float belly_rise(const elevmap_t *m, float x, float y, float hdg, float belly_h, float *ground)
+{
+    float c = cosf(hdg), s = sinf(hdg);
+    /* Least squares z = a + b u + d v over the wheels (u forward, v left). */
+    double S = 0, Su = 0, Sv = 0, Suu = 0, Svv = 0, Suv = 0, Sz = 0, Suz = 0, Svz = 0;
+    int nw = 0;
+    for (int i = -1; i <= 1; i++)
+        for (int j = -1; j <= 1; j += 2) {
+            float u = i * BELLY_WHEEL_X, v = j * BELLY_WHEEL_Y;
+            int idx = em_index(m, x + u * c - v * s, y + u * s + v * c);
+            if (idx < 0 || m->cls[idx] == EM_UNKNOWN || m->hits[idx] == 0)
+                continue;
+            double z = m->z_sum[idx] / (double)m->hits[idx];
+            S += 1; Su += u; Sv += v; Suu += u * u; Svv += v * v; Suv += u * v;
+            Sz += z; Suz += u * z; Svz += v * z;
+            nw++;
+        }
+    if (nw < 4)
+        return -1.0f;
+    /* Solve the 3x3 normal equations (Cramer). */
+    double A[3][3] = { { S, Su, Sv }, { Su, Suu, Suv }, { Sv, Suv, Svv } }, B[3] = { Sz, Suz, Svz };
+    double det = A[0][0] * (A[1][1] * A[2][2] - A[1][2] * A[2][1]) -
+                 A[0][1] * (A[1][0] * A[2][2] - A[1][2] * A[2][0]) +
+                 A[0][2] * (A[1][0] * A[2][1] - A[1][1] * A[2][0]);
+    if (fabs(det) < 1e-9)
+        return -1.0f;
+    double sol[3];
+    for (int k = 0; k < 3; k++) {
+        double M[3][3];
+        for (int r = 0; r < 3; r++)
+            for (int q = 0; q < 3; q++)
+                M[r][q] = q == k ? B[r] : A[r][q];
+        sol[k] = (M[0][0] * (M[1][1] * M[2][2] - M[1][2] * M[2][1]) -
+                  M[0][1] * (M[1][0] * M[2][2] - M[1][2] * M[2][0]) +
+                  M[0][2] * (M[1][0] * M[2][1] - M[1][1] * M[2][0])) / det;
+    }
+    float worst = -1e9f;
+    for (int i = -1; i <= 1; i++)
+        for (int j = -1; j <= 1; j++) {
+            float u = i * BELLY_BODY_X, v = j * BELLY_BODY_Y;
+            int idx = em_index(m, x + u * c - v * s, y + u * s + v * c);
+            if (idx < 0 || m->cls[idx] == EM_UNKNOWN || m->hits[idx] == 0)
+                continue;
+            float plane = (float)(sol[0] + sol[1] * u + sol[2] * v);
+            float rise = m->z_max[idx] - (plane + belly_h);
+            if (rise > worst) {
+                worst = rise;
+                if (ground) *ground = m->z_max[idx] - plane;
+            }
+        }
+    return worst;
+}
+
 static float seg_len(const vf_pt_t *a, const vf_pt_t *b)
 {
     return hypotf(b->x - a->x, b->y - a->y);
@@ -177,7 +249,7 @@ vf_result_t vf_check(const vf_limits_t *L, const elevmap_t *m, const vf_pt_t *p,
      * of an unseen area (see unseen_area()). Near the start the path may not
      * be required to get clearer than the rover already is. */
     float c_start = vf_clearance(m, rx, ry, cap);
-    float minc = cap, s = 0.0f, last_fp = -1.0f;
+    float minc = cap, s = 0.0f, last_fp = -1.0f, last_belly = -1.0f;
     for (int i = 0; i + 1 < n; i++) {
         float l = seg_len(&p[i], &p[i + 1]);
         int steps = (int)ceilf(l / SAMPLE_M);
@@ -211,17 +283,38 @@ vf_result_t vf_check(const vf_limits_t *L, const elevmap_t *m, const vf_pt_t *p,
             if (c < need)
                 return fail(VF_CLEARANCE, c, need, at, minc);
             uint8_t cls = m->cls[idx];
+            if (L->keepout && L->keepout[idx])
+                return fail(VF_KEEPOUT, at, 0, at, minc);
             int in_window = at > L->dead_zone_m && at <= L->known_horizon_m;
             if (in_window && at - last_fp >= 0.25f) {
                 last_fp = at;
                 if (footprint_unseen(m, x, y, L->body_r_m, rx, ry, L->dead_zone_m))
                     return fail(VF_UNKNOWN, at, L->known_horizon_m, at, minc);
             }
+            /* Belly: wherever heights are known beyond the blind zone. */
+            if (L->belly_h_m > 0.0f && at > L->dead_zone_m && at - last_belly >= 0.25f) {
+                last_belly = at;
+                float lim = L->belly_h_m - L->belly_margin_m, ground = 0.0f;
+                float hdg = atan2f(p[i + 1].y - p[i].y, p[i + 1].x - p[i].x);
+                if (belly_rise(m, x, y, hdg, lim, &ground) > 0.0f)
+                    return fail(VF_BELLY, ground, lim, at, minc);
+            }
             if (cls == EM_UNKNOWN) {
                 if (in_window && unseen_area(m, idx))
                     return fail(VF_UNKNOWN, at, L->known_horizon_m, at, minc);
-            } else if (m->slope_deg[idx] > L->max_tilt_deg) {
-                return fail(VF_TILT, m->slope_deg[idx], L->max_tilt_deg, at, minc);
+            } else {
+                /* Terrain: tilt and slip limits of this material (unknown or
+                 * unsure type counts as sand), and its speed cap. Within the
+                 * first TERRAIN_FREE_M the rover is already standing there. */
+                tv_cell_t tc = tv_cell(m, idx);
+                float lim = fminf(tc.tilt_limit, L->max_tilt_deg);
+                if (at > TERRAIN_FREE_M && tc.slope_deg > lim)
+                    return fail(VF_TILT, tc.slope_deg, lim, at, minc);
+                if (at > TERRAIN_FREE_M && tc.slip > TV_SLIP_PLAN_MAX)
+                    return fail(VF_SLIP, tc.slip, TV_SLIP_PLAN_MAX, at, minc);
+                float v = p[i].v + t * (p[i + 1].v - p[i].v);
+                if (v > tc.v_cap + 0.02f)
+                    return fail(VF_TERRAIN_SPEED, v, tc.v_cap, at, minc);
             }
         }
         s += l;
@@ -262,6 +355,29 @@ float vf_first_violation(const vf_limits_t *L, const elevmap_t *m, const vf_pt_t
 
 void vf_speed_profile(const vf_limits_t *L, vf_pt_t *p, int n, float v_cruise, float v_end)
 {
+    vf_speed_profile_map(L, NULL, p, n, v_cruise, v_end);
+}
+
+/* Lowest terrain speed cap along segment a-b (sampled like vf_check). */
+static float seg_cap(const elevmap_t *m, const vf_pt_t *a, const vf_pt_t *b)
+{
+    float cap = 1e9f, l = seg_len(a, b);
+    int steps = (int)ceilf(l / SAMPLE_M);
+    for (int k = 0; k <= steps; k++) {
+        float t = steps ? (float)k / (float)steps : 0.0f;
+        int idx = em_index(m, a->x + t * (b->x - a->x), a->y + t * (b->y - a->y));
+        if (idx >= 0 && m->cls[idx] != EM_UNKNOWN)
+            cap = fminf(cap, tv_cell(m, idx).v_cap);
+        else
+            cap = fminf(cap, TV_V_UNSURE); /* not seen yet: by the time the rover
+                                              gets there it may be sand */
+    }
+    return cap;
+}
+
+void vf_speed_profile_map(const vf_limits_t *L, const elevmap_t *m, vf_pt_t *p, int n,
+                          float v_cruise, float v_end)
+{
     if (n <= 0)
         return;
     for (int i = 0; i < n; i++) {
@@ -270,6 +386,11 @@ void vf_speed_profile(const vf_limits_t *L, vf_pt_t *p, int n, float v_cruise, f
             float k = curvature_at(p, i);
             if (k > 1e-3f)
                 v = fminf(v, sqrtf(L->a_lat_max / k));
+        }
+        if (m) {
+            /* Both neighbouring segments: speed is interpolated between points. */
+            if (i > 0) v = fminf(v, seg_cap(m, &p[i - 1], &p[i]));
+            if (i + 1 < n) v = fminf(v, seg_cap(m, &p[i], &p[i + 1]));
         }
         p[i].v = v;
     }

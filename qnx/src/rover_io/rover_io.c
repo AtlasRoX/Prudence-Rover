@@ -18,6 +18,7 @@
  */
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <pthread.h>
@@ -328,6 +329,51 @@ static int handle_frame(const sim_hdr_t *h, const uint8_t *p)
         g_shm->state_count++;
         seq_write_end(&g_shm->seq);
         return 0;
+    case SIM_POWER: {
+        if (h->len != sizeof(sim_power_t))
+            return -1;
+        sim_power_t pw;
+        memcpy(&pw, p, sizeof pw);
+        /* Z3: plausible numbers only (a 2 kWh battery, a 1 kW load at most). */
+        const float v[] = { pw.battery_wh, pw.battery_cap_wh, pw.solar_w, pw.load_w, pw.drive_w,
+                            pw.sun_elev_deg, pw.dust_factor, pw.sol_hour, pw.night_load_w };
+        for (unsigned i = 0; i < sizeof v / sizeof v[0]; i++)
+            if (!isfinite(v[i]))
+                return -1;
+        if (pw.battery_cap_wh <= 0.0f || pw.battery_cap_wh > 2000.0f || pw.battery_wh < 0.0f ||
+            pw.battery_wh > pw.battery_cap_wh * 1.01f || pw.solar_w < 0.0f || pw.solar_w > 1000.0f ||
+            pw.load_w < 0.0f || pw.load_w > 1000.0f || pw.drive_w < 0.0f || pw.drive_w > pw.load_w + 1.0f ||
+            fabsf(pw.sun_elev_deg) > 90.0f || pw.dust_factor < 0.0f || pw.dust_factor > 1.0f ||
+            pw.sol_hour < 0.0f || pw.sol_hour >= 24.7f || pw.night_load_w < 0.0f || pw.night_load_w > 500.0f)
+            return -1;
+        seq_write_begin(&g_shm->seq);
+        g_shm->power = pw;
+        g_shm->power_rx_ns = t;
+        seq_write_end(&g_shm->seq);
+        return 0;
+    }
+    case SIM_ORBITAL: {
+        if (h->len < sizeof(sim_map_hdr_t))
+            return -1;
+        const sim_map_hdr_t *o = (const void *)p;
+        /* Z3: a sane grid that covers at most a few km, labels in range. */
+        if (o->w < 2 || o->h < 2 || o->w > SIM_ORBITAL_MAX_N || o->h > SIM_ORBITAL_MAX_N ||
+            !(o->cell_m >= 0.25f && o->cell_m <= 50.0f) || !isfinite(o->x0) || !isfinite(o->y0) ||
+            fabsf(o->x0) > 5000.0f || fabsf(o->y0) > 5000.0f ||
+            h->len != sizeof(sim_map_hdr_t) + sizeof(sim_orbital_cell_t) * (uint32_t)o->w * o->h)
+            return -1;
+        const sim_orbital_cell_t *c = (const void *)(p + sizeof(sim_map_hdr_t));
+        for (uint32_t k = 0; k < (uint32_t)o->w * o->h; k++)
+            if (c[k].terrain >= SIM_TERRAIN_COUNT)
+                return -1;
+        seq_write_begin(&g_shm->seq);
+        g_shm->orbital = *o;
+        memcpy(g_shm->orb, c, sizeof(sim_orbital_cell_t) * (size_t)o->w * o->h);
+        g_shm->orbital_count++;
+        seq_write_end(&g_shm->seq);
+        printf("rover_io: orbital map %ux%u cells of %.1f m\n", o->w, o->h, (double)o->cell_m);
+        return 0;
+    }
     case SIM_GOAL:
         if (h->len != sizeof(sim_goal_t))
             return -1;
@@ -340,12 +386,16 @@ static int handle_frame(const sim_hdr_t *h, const uint8_t *p)
         if (h->len < sizeof(sim_scan_hdr_t))
             return -1;
         const sim_scan_hdr_t *s = (const void *)p;
-        if (s->n > SENSOR_MAX_POINTS || h->len != sizeof(sim_scan_hdr_t) + 12u * s->n)
+        if (s->n > SENSOR_MAX_POINTS || h->len != sizeof(sim_scan_hdr_t) + sizeof(sim_point_t) * s->n)
             return -1;
+        const sim_point_t *pt = (const void *)(p + sizeof(sim_scan_hdr_t));
+        for (uint32_t k = 0; k < s->n; k++)        /* Z3: labels must be in range */
+            if (pt[k].terrain >= SIM_TERRAIN_COUNT)
+                return -1;
         uint32_t count;
         seq_write_begin(&g_shm->seq);
         g_shm->scan = *s;
-        memcpy(g_shm->pts, p + sizeof(sim_scan_hdr_t), 12u * s->n);
+        memcpy(g_shm->pts, pt, sizeof(sim_point_t) * s->n);
         g_shm->scan_rx_ns = t;
         count = ++g_shm->scan_count;
         seq_write_end(&g_shm->seq);

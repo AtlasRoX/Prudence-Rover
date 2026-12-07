@@ -160,6 +160,8 @@ static void snapshot_map(void)
         g_snap.n = g_map->map.n;
         memcpy(g_snap.cls, g_map->map.cls, sizeof g_snap.cls);
         memcpy(g_snap.slope_deg, g_map->map.slope_deg, sizeof g_snap.slope_deg);
+        memcpy(g_snap.mat, g_map->map.mat, sizeof g_snap.mat);
+        memcpy(g_snap.mat_conf, g_map->map.mat_conf, sizeof g_snap.mat_conf);
         if (!seq_read_retry(&g_map->seq, v))
             return;
     }
@@ -261,7 +263,8 @@ int main(int argc, char **argv)
         if (n >= 2) {
             for (int i = 0; i < n; i++)
                 pts[i] = (vf_pt_t){ xy[2 * i], xy[2 * i + 1], 0 };
-            vf_speed_profile(&lim, pts, n, 0.6f, 0.3f);
+            snapshot_map();   /* speeds follow the terrain caps the verifier enforces */
+            vf_speed_profile_map(&lim, &g_snap, pts, n, 0.6f, 0.3f);
             for (int i = 0; i < n; i++)
                 prop.pts[i] = (traj_pt_t){ pts[i].x, pts[i].y, pts[i].v };
             prop.type = VER_MSG_PROPOSAL;

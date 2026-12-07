@@ -10,6 +10,18 @@ var _dist := 9.0
 var _focus := Vector3.ZERO
 
 
+# Optional start view for screenshots: --cam-dist=4 --cam-yaw=-135 --cam-pitch=-20
+func _ready() -> void:
+    for a in OS.get_cmdline_user_args():
+        var kv := a.trim_prefix("--").split("=", true, 1)
+        if kv.size() != 2:
+            continue
+        match kv[0]:
+            "cam-dist": _dist = clampf(float(kv[1]), 1.5, 80.0)
+            "cam-yaw": _yaw = deg_to_rad(float(kv[1]))
+            "cam-pitch": _pitch = clampf(deg_to_rad(float(kv[1])), deg_to_rad(-85.0), deg_to_rad(-2.0))
+
+
 func _unhandled_input(event: InputEvent) -> void:
     if event is InputEventMouseMotion and Input.is_mouse_button_pressed(MOUSE_BUTTON_RIGHT):
         _yaw -= event.relative.x * 0.006

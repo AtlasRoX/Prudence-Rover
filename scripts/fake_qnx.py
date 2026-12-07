@@ -16,11 +16,11 @@ import struct
 import time
 
 MAGIC = 0x4E445250
-VERSION = 1
+VERSION = 2
 HDR = struct.Struct("<IHHII")
 HELLO, STATE, SCAN, GOAL, RESET = 1, 2, 3, 4, 5
 CMD, PATH, STATUS, EVENT = 101, 102, 103, 104
-STATE_FMT = struct.Struct("<Q8fI")
+STATE_FMT = struct.Struct("<Q9fI")
 SCAN_HDR = struct.Struct("<Q3fI")
 CMD_FMT = struct.Struct("<Q2fI")
 PATH_HDR = struct.Struct("<BBH")
@@ -66,11 +66,11 @@ class Session:
     def handle(self, mtype, p):
         self.counts[mtype] = self.counts.get(mtype, 0) + 1
         if mtype == STATE:
-            t, x, y, z, roll, pitch, yaw, v, w, flags = STATE_FMT.unpack(p)
+            t, x, y, z, roll, pitch, yaw, v, w, v_wheel, flags = STATE_FMT.unpack(p)
             self.pose = (x, y, yaw, v, flags)
         elif mtype == SCAN:
             t, x, y, yaw, n = SCAN_HDR.unpack_from(p)
-            assert len(p) == SCAN_HDR.size + 12 * n, "scan size mismatch"
+            assert len(p) == SCAN_HDR.size + 16 * n, "scan size mismatch"
             self.points = n
         elif mtype == GOAL:
             self.goal = struct.unpack("<2f", p)

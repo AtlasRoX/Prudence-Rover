@@ -15,6 +15,7 @@ static uint8_t s_state[NN];  /* 0 new, 1 open, 2 closed */
 static int32_t s_heap[NN];
 static int32_t s_pos[NN];    /* index in s_heap, for decrease-key */
 static int32_t s_trace[NN];
+static int32_t s_corner[NN];
 static int     s_hn;
 
 static void heap_swap(int a, int b)
@@ -79,8 +80,11 @@ static int cell_of(const as_params_t *p, float x, float y)
 
 static void build_costs(const as_params_t *p)
 {
-    for (int i = 0; i < NN; i++)
+    for (int i = 0; i < NN; i++) {
         s_cost[i] = p->cls[i] == EM_UNKNOWN ? p->unknown_cost : 1.0f;
+        if (p->cost && p->cost[i] > 1.0f)
+            s_cost[i] *= p->cost[i];
+    }
 
     float rl = p->lethal_r_m / p->cell_m, rm = p->margin_r_m / p->cell_m;
     int r = (int)ceilf(rm);
@@ -197,6 +201,58 @@ static int search(int start, int goal, as_report_t *rep)
     return s_state[goal] == 2;
 }
 
+/* Cost of the straight line between the centres of cells a and b, in the
+ * units of s_g (cells times the cost multiplier), or -1 if it crosses a
+ * lethal cell. Sampled every 0.2 cell. */
+static float line_cost(int a, int b)
+{
+    float ax = (float)(a % N) + 0.5f, ay = (float)(a / N) + 0.5f;
+    float dx = (float)(b % N) + 0.5f - ax, dy = (float)(b / N) + 0.5f - ay;
+    float len = sqrtf(dx * dx + dy * dy);
+    int steps = (int)ceilf(len / 0.2f);
+    if (steps < 1)
+        return 0.0f;
+    float ds = len / (float)steps, c = 0.0f;
+    for (int k = 0; k < steps; k++) {
+        float t = ((float)k + 0.5f) / (float)steps;
+        int x = (int)(ax + t * dx), y = (int)(ay + t * dy);
+        float sc = s_cost[y * N + x];
+        if (sc < 0.0f)
+            return -1.0f;
+        c += sc * ds;
+    }
+    return c;
+}
+
+/* Any-angle path from the grid path (string pulling). A grid path only moves
+ * in 8 directions, so it zigzags and runs up to 8 % longer than a straight
+ * line. From each corner, the path goes straight to the farthest later cell
+ * of the grid path that the straight line reaches with no lethal cell and at
+ * no more cost than the grid path between them. So the result is never more
+ * expensive than the A* path under the same cost map: it is shorter on
+ * uniform ground and still goes around a sand patch when that is cheaper.
+ * Writes corner indices (0 = start, len - 1 = goal, counted from the start)
+ * to s_corner and returns how many. */
+static int smooth(int len)
+{
+#define TR(i) s_trace[len - 1 - (i)]
+    int nc = 0, a = 0;
+    s_corner[nc++] = 0;
+    while (a < len - 1) {
+        int best = a + 1;
+        for (int j = a + 2; j < len; j++) {
+            float lc = line_cost(TR(a), TR(j));
+            if (lc < 0.0f || lc > s_g[TR(j)] - s_g[TR(a)] + 1e-3f)
+                break;
+            best = j;
+        }
+        s_corner[nc++] = best;
+        a = best;
+    }
+    return nc;
+#undef TR
+}
+
 as_report_t as_plan(const as_params_t *p, float sx, float sy, float gx, float gy,
                     as_pt_t *out, int max_out)
 {
@@ -214,27 +270,37 @@ as_report_t as_plan(const as_params_t *p, float sx, float sy, float gx, float gy
     if (!search(start, goal, &rep) && !(escape_bubble(p, start) && search(start, goal, &rep)))
         return rep;
 
-    /* Walk back from the goal, then emit start, every stride-th cell, goal. */
+    /* Walk back from the goal; s_trace[len - 1] is the start. */
     int len = 0;
     for (int32_t c = goal; c != -1; c = s_parent[c])
         s_trace[len++] = c;
+    int nc = smooth(len);
+
+    /* Emit the start, points every stride cells along each straight leg,
+     * and the goal. */
     int stride = p->stride > 0 ? p->stride : 1;
     float plen = 0.0f;
-    for (int i = len - 1; i > 0; i--) {
-        int a = s_trace[i], b = s_trace[i - 1];
-        plen += ((a % N != b % N) && (a / N != b / N)) ? 1.41421356f : 1.0f;
-    }
-    rep.length_m = plen * p->cell_m;
-
     int n = 0;
     if (n < max_out)
         out[n++] = (as_pt_t){ sx, sy };
-    for (int i = len - 1 - stride; i > 0 && n < max_out - 1; i -= stride) {
-        int c = s_trace[i];
-        out[n++] = (as_pt_t){ p->x0 + ((c % N) + 0.5f) * p->cell_m, p->y0 + ((c / N) + 0.5f) * p->cell_m };
+    for (int k = 1; k < nc; k++) {
+        int a = s_trace[len - 1 - s_corner[k - 1]], b = s_trace[len - 1 - s_corner[k]];
+        float ax = (float)(a % N) + 0.5f, ay = (float)(a / N) + 0.5f;
+        float bx = (float)(b % N) + 0.5f, by = (float)(b / N) + 0.5f;
+        float l = sqrtf((bx - ax) * (bx - ax) + (by - ay) * (by - ay));
+        plen += l;
+        int pieces = (int)ceilf(l / (float)stride);
+        if (pieces < 1) pieces = 1;
+        int last = k == nc - 1 ? pieces - 1 : pieces;   /* the goal itself comes last */
+        for (int i = 1; i <= last && n < max_out - 1; i++) {
+            float t = (float)i / (float)pieces;
+            out[n++] = (as_pt_t){ p->x0 + (ax + t * (bx - ax)) * p->cell_m,
+                                  p->y0 + (ay + t * (by - ay)) * p->cell_m };
+        }
     }
     if (n < max_out)
         out[n++] = (as_pt_t){ gx, gy };
+    rep.length_m = plen * p->cell_m;
     rep.n = n;
     rep.result = AS_OK;
     return rep;

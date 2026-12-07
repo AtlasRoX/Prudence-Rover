@@ -28,6 +28,7 @@
 #include <unistd.h>
 
 #include "prudence_ipc.h"
+#include "trav.h"
 
 #define TILE_W 80
 #define TILE_H 80
@@ -40,7 +41,9 @@ static int g_sup_coid = -1;
 
 /* Private copy of the newest scan. */
 static sim_scan_hdr_t g_scan;
+static sim_point_t g_raw[SENSOR_MAX_POINTS];
 static float g_pts[SENSOR_MAX_POINTS][3];
+static uint8_t g_mat[SENSOR_MAX_POINTS], g_conf[SENSOR_MAX_POINTS];
 static uint32_t g_scan_count, g_reset_count, g_last_scan;
 static uint64_t g_scan_rx_ns;
 static float g_world_size = 64.0f;
@@ -81,7 +84,7 @@ static int read_scan(void)
         sim_scan_hdr_t hdr = g_sens->scan;
         uint64_t rx = g_sens->scan_rx_ns;
         uint32_t n = hdr.n <= SENSOR_MAX_POINTS ? hdr.n : 0;
-        memcpy(g_pts, g_sens->pts, 12u * n);
+        memcpy(g_raw, g_sens->pts, sizeof(sim_point_t) * n);
         if (seq_read_retry(&g_sens->seq, v))
             continue;
         if (count == g_last_scan && resets == g_reset_count)
@@ -113,7 +116,14 @@ static void integrate_scan(void)
     uint64_t t0 = now_ns();
     em_box_t box;
     seq_write_begin(&g_map->seq);
-    em_insert(&g_map->map, &g_pts[0][0], g_scan.n, &box);
+    for (uint32_t k = 0; k < g_scan.n; k++) {
+        g_pts[k][0] = g_raw[k].x;
+        g_pts[k][1] = g_raw[k].y;
+        g_pts[k][2] = g_raw[k].z;
+        g_mat[k] = g_raw[k].terrain;   /* enum sim_terrain == enum em_material */
+        g_conf[k] = g_raw[k].conf;
+    }
+    em_insert_labelled(&g_map->map, &g_pts[0][0], g_mat, g_conf, g_scan.n, &box);
     em_classify(&g_map->map, box);
     g_map->scans++;
     g_map->update_ns = now_ns();
@@ -155,6 +165,29 @@ static void send_overlay(void)
     (void)v;
     em_tile(&g_map->map, g_map->rover_x, g_map->rover_y, TILE_W, TILE_H,
             buf + sizeof *h, &h->x0, &h->y0);
+    /* Show free cells the planner treats with care: risky soil, or a
+     * terrain type that is not confidently known. */
+    {
+        uint8_t *cells = buf + sizeof *h;
+        const elevmap_t *m = &g_map->map;
+        for (int r = 0; r < TILE_H; r++) {
+            for (int c = 0; c < TILE_W; c++) {
+                uint8_t *cl = &cells[r * TILE_W + c];
+                if (*cl != SIM_MAP_FREE)
+                    continue;
+                int i = em_index(m, h->x0 + (c + 0.5f) * m->cell_m, h->y0 + (r + 0.5f) * m->cell_m);
+                if (i < 0)
+                    continue;
+                tv_cell_t tc = tv_cell(m, i);
+                if (tc.lethal)
+                    *cl = SIM_MAP_STEEP;
+                else if (tc.conf < TV_CONF_MIN)
+                    *cl = SIM_MAP_UNCERTAIN;
+                else if (tc.mat == EM_MAT_SAND || tc.mat == EM_MAT_GRAVEL)
+                    *cl = SIM_MAP_CAUTION;
+            }
+        }
+    }
     h->cell_m = g_map->map.cell_m;
     h->w = TILE_W;
     h->h = TILE_H;

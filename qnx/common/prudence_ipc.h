@@ -106,9 +106,17 @@ typedef struct {
     sim_scan_hdr_t scan;
     uint64_t       scan_rx_ns;
     uint32_t       scan_count;
-    float          pts[SENSOR_MAX_POINTS][3];
+    sim_point_t    pts[SENSOR_MAX_POINTS]; /* with terrain label and confidence */
 
     uint32_t bad_frames;       /* rejected by validation (Z3)                */
+
+    sim_power_t power;         /* battery and solar telemetry                */
+    uint64_t    power_rx_ns;   /* 0 = no power telemetry yet                 */
+
+    /* Orbital map of the area (planning prior only, never verified against) */
+    uint32_t           orbital_count; /* bumps on every new orbital map; 0 = none */
+    sim_map_hdr_t      orbital;
+    sim_orbital_cell_t orb[SIM_ORBITAL_MAX_N * SIM_ORBITAL_MAX_N];
 } sensor_shm_t;
 
 /* ---- /prudence_map, written by perception ------------------------------ */

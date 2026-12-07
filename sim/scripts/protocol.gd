@@ -6,7 +6,7 @@
 extends RefCounted
 
 const MAGIC := 0x4E445250  # bytes "PRDN"
-const VERSION := 1
+const VERSION := 2
 const HEADER_SIZE := 16
 const MAX_PAYLOAD := 65536
 
@@ -17,6 +17,8 @@ const SCAN := 3
 const GOAL := 4
 const RESET := 5
 const DEMO := 6   # demo control text, only if rover_io runs with -D
+const POWER := 7  # battery, solar panels, loads, 1 Hz
+const ORBITAL := 8  # orbital map of the area (heights and terrain types), after HELLO
 # QNX -> simulator
 const CMD := 101
 const PATH := 102
@@ -28,18 +30,37 @@ const MAP_UNKNOWN := 0
 const MAP_FREE := 1
 const MAP_OBSTACLE := 2
 const MAP_STEEP := 3
+const MAP_CAUTION := 4     # traversable but risky soil (sand, sharp gravel)
+const MAP_UNCERTAIN := 5   # terrain type not confidently known
+
+# Terrain type per scan point (camera terrain classifier). Keep in sync with
+# enum sim_terrain in qnx/common/sim_protocol.h.
+const TERRAIN_UNKNOWN := 0
+const TERRAIN_BEDROCK := 1
+const TERRAIN_SOIL := 2
+const TERRAIN_SAND := 3
+const TERRAIN_GRAVEL := 4
+const TERRAIN_ROCK := 5
 
 const STATE_COLLIDED := 1 << 0
 const STATE_TIPPED := 1 << 1
 const STATE_SIM_WATCHDOG := 1 << 2
 const STATE_MANUAL := 1 << 3
 const STATE_GOAL_REACHED := 1 << 4
+const STATE_EMBEDDED := 1 << 5   # stuck in soft sand for good
+const STATE_BELLY := 1 << 6      # chassis underside resting on a rock
 
 const CMD_ESTOP := 1 << 0
+
+const POWER_HEATERS := 1 << 0    # survival heaters on
+const POWER_BROWNOUT := 1 << 1   # battery empty: the sim cut the motors
 
 const PATH_AI_PROPOSAL := 0
 const PATH_EXECUTED := 1
 const PATH_FALLBACK := 2
+const PATH_ALTERNATIVE := 3   # other routes QNX compared
+const PATH_RECOVERY := 4      # reverse along the rover's own tracks
+const PATH_KEEPOUT := 5       # keep-out zone centres, 1 m radius each
 
 const VERDICT_ACCEPTED := 0
 const VERDICT_REJECTED := 1
@@ -72,7 +93,7 @@ static func hello(world_seed: int, world_size_m: float) -> PackedByteArray:
 
 
 static func state(t_us: int, pos_w: Vector3, roll: float, pitch: float, yaw: float,
-        v: float, omega: float, flags: int) -> PackedByteArray:
+        v: float, omega: float, v_wheel: float, flags: int) -> PackedByteArray:
     var b := StreamPeerBuffer.new()
     b.put_u64(t_us)
     b.put_float(pos_w.x)
@@ -81,28 +102,34 @@ static func state(t_us: int, pos_w: Vector3, roll: float, pitch: float, yaw: flo
     b.put_float(roll)
     b.put_float(pitch)
     b.put_float(yaw)
-    b.put_float(v)
+    b.put_float(v)          # over ground (visual odometry)
     b.put_float(omega)
+    b.put_float(v_wheel)    # wheel odometry: slip = 1 - v / v_wheel
     b.put_u32(flags)
     return b.data_array
 
 
 # points_g: hit points in godot coordinates; sent in the world frame.
-static func scan(t_us: int, x: float, y: float, yaw: float, points_g: PackedVector3Array) -> PackedByteArray:
+# terrain / conf: one byte each per point (classifier output), same order.
+static func scan(t_us: int, x: float, y: float, yaw: float, points_g: PackedVector3Array,
+        terrain: PackedByteArray, conf: PackedByteArray) -> PackedByteArray:
     var n := points_g.size()
     var out := PackedByteArray()
-    out.resize(24 + n * 12)
+    out.resize(24 + n * 16)
     out.encode_u64(0, t_us)
     out.encode_float(8, x)
     out.encode_float(12, y)
     out.encode_float(16, yaw)
     out.encode_u32(20, n)
     var o := 24
-    for p in points_g:
+    for i in n:
+        var p := points_g[i]
         out.encode_float(o, p.x)
         out.encode_float(o + 4, -p.z)
         out.encode_float(o + 8, p.y)
-        o += 12
+        out.encode_u8(o + 12, terrain[i] if i < terrain.size() else TERRAIN_UNKNOWN)
+        out.encode_u8(o + 13, conf[i] if i < conf.size() else 0)
+        o += 16
     return out
 
 
@@ -116,6 +143,41 @@ static func goal(x: float, y: float) -> PackedByteArray:
 static func reset(world_seed: int) -> PackedByteArray:
     var b := StreamPeerBuffer.new()
     b.put_u32(world_seed)
+    return b.data_array
+
+
+# sim_map_hdr_t + w*h sim_orbital_cell_t (int16 z_cm, uint8 terrain, pad).
+static func orbital(x0: float, y0: float, cell_m: float, w: int, h: int,
+        z_cm: PackedInt32Array, terr: PackedByteArray) -> PackedByteArray:
+    var b := StreamPeerBuffer.new()
+    b.put_float(x0)
+    b.put_float(y0)
+    b.put_float(cell_m)
+    b.put_u16(w)
+    b.put_u16(h)
+    for i in w * h:
+        b.put_16(clampi(z_cm[i], -32768, 32767))
+        b.put_u8(terr[i])
+        b.put_u8(0)
+    return b.data_array
+
+
+# sim_power_t, 48 bytes.
+static func power(t_us: int, battery_wh: float, cap_wh: float, solar_w: float, load_w: float,
+        drive_w: float, sun_elev_deg: float, dust: float, sol_hour: float,
+        night_load_w: float, flags: int) -> PackedByteArray:
+    var b := StreamPeerBuffer.new()
+    b.put_u64(t_us)
+    b.put_float(battery_wh)
+    b.put_float(cap_wh)
+    b.put_float(solar_w)
+    b.put_float(load_w)
+    b.put_float(drive_w)
+    b.put_float(sun_elev_deg)
+    b.put_float(dust)
+    b.put_float(sol_hour)
+    b.put_float(night_load_w)
+    b.put_u32(flags)
     return b.data_array
 
 

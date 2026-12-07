@@ -71,7 +71,11 @@ func _ready() -> void:
     _help.text = "\n".join([
         "LEGEND  green: AI path verified    red: AI path rejected",
         "        amber: trusted A* fallback  white: actual track",
-        "QNX MAP red: obstacle   orange: too steep   faint green: free",
+        "        thin yellow / dim red: routes compared (feasible / failed)",
+        "        cyan: recovery (reverse in tracks)   red rings: keep-out zones",
+        "QNX MAP red: obstacle  orange: too steep  amber: risky soil",
+        "        violet: terrain uncertain   faint green: free",
+        "POINTS  grey bedrock  red soil  yellow sand  violet gravel  blue rock",
         "",
         "click: set goal   right-drag: orbit   wheel: zoom   C: top view",
         "R: new world   T: restart run   P: point cloud   G: QNX map   H: hide help",
@@ -116,8 +120,8 @@ func _process(delta: float) -> void:
     _caption.position = Vector2(cx - _caption.size.x * 0.5, MARGIN)
     _banner.position = Vector2(cx - _banner.size.x * 0.5, 80.0)
     _verdict.position = Vector2(cx - _verdict.size.x * 0.5, 132.0)
-    var gy := _help.position.y - _graph.size.y - 10.0 if _help.visible else vp.y - _graph.size.y - MARGIN
-    _graph.position = Vector2(vp.x - _graph.size.x - MARGIN, gy)
+    # Jitter graph on the left, under the rover panel: the right panel is tall.
+    _graph.position = Vector2(MARGIN, _left.position.y + _left.size.y + 10.0)
     if _verdict_t > 0.0:
         _verdict_t -= delta
         _verdict.modulate.a = clampf(_verdict_t / 0.6, 0.0, 1.0)

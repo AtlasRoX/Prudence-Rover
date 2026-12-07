@@ -1,5 +1,6 @@
-# 3D overlay: AI proposal / verified / fallback paths, the rover's actual
-# track, the goal flag and the live point cloud.
+# 3D overlay: AI proposal / verified / fallback paths, the routes QNX compared,
+# recovery path and keep-out zones, the rover's actual track and wheel ruts,
+# the goal flag, the QNX map and the live point cloud.
 extends Node3D
 
 const Proto = preload("res://scripts/protocol.gd")
@@ -10,21 +11,38 @@ const COL_FALLBACK := Color(1.00, 0.66, 0.10)
 const COL_EXECUTED := Color(0.20, 0.95, 0.35)
 const COL_TRACK := Color(0.95, 0.95, 0.95)
 const COL_POINTS := Color(0.30, 0.85, 1.00)
+const COL_ALT_OK := Color(1.00, 0.95, 0.55)
+const COL_ALT_BAD := Color(0.62, 0.16, 0.16)
+const COL_RECOVERY := Color(0.20, 0.95, 1.00)
+const COL_KEEPOUT := Color(1.00, 0.15, 0.15)
+const COL_RUT := Color(0.32, 0.20, 0.14, 0.75)
+const KEEPOUT_R := 1.0
+# Point colour by the classifier's terrain class: unknown, bedrock, soil, sand, gravel, rock.
+const CLASS_COLORS := [Color(0.30, 0.85, 1.00), Color(0.80, 0.80, 0.88), Color(0.95, 0.50, 0.30),
+    Color(1.00, 0.88, 0.40), Color(0.65, 0.50, 0.95), Color(0.30, 0.85, 1.00)]
+const RUT_CHUNK := 60
+const MAX_RUT_CHUNKS := 80
 const MAX_POINTS := 4096
 const MAX_TRACK := 3000
 const MAX_MAP_CELLS := 80 * 80
-# unknown (not drawn), free, obstacle, steep
-const MAP_COLORS := [Color(0, 0, 0, 0), Color(0.3, 0.95, 0.45, 0.33), Color(1.0, 0.15, 0.15, 0.6), Color(1.0, 0.55, 0.1, 0.5)]
+# unknown (not drawn), free, obstacle, steep, caution (risky soil), uncertain
+const MAP_COLORS := [Color(0, 0, 0, 0), Color(0.3, 0.95, 0.45, 0.33), Color(1.0, 0.15, 0.15, 0.6),
+    Color(1.0, 0.55, 0.1, 0.5), Color(1.0, 0.80, 0.15, 0.5), Color(0.62, 0.56, 0.78, 0.5)]
 
 var terrain
 var _map: MultiMeshInstance3D
 
-var _paths := {}           # kind -> MeshInstance3D
+var _paths := {}           # kind (or kind * 10 + verdict for alternatives) -> MeshInstance3D
 var _track := PackedVector3Array()
 var _track_mesh: MeshInstance3D
 var _goal: Node3D
 var _cloud: MultiMeshInstance3D
 var _mat: StandardMaterial3D
+var _rut_mat: StandardMaterial3D
+var _rut_l := PackedVector3Array()
+var _rut_r := PackedVector3Array()
+var _rut_mesh: MeshInstance3D
+var _rut_chunks: Array[MeshInstance3D] = []
 
 
 func _ready() -> void:
@@ -34,12 +52,20 @@ func _ready() -> void:
     _mat.vertex_color_is_srgb = true
     _mat.cull_mode = BaseMaterial3D.CULL_DISABLED
 
-    for kind in [Proto.PATH_AI_PROPOSAL, Proto.PATH_EXECUTED, Proto.PATH_FALLBACK]:
-        var mi := MeshInstance3D.new()
-        mi.mesh = ImmediateMesh.new()
-        mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-        add_child(mi)
-        _paths[kind] = mi
+    # Ruts: darker, disturbed soil (unshaded, so it reads the same from any side).
+    _rut_mat = StandardMaterial3D.new()
+    _rut_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+    _rut_mat.vertex_color_use_as_albedo = true
+    _rut_mat.vertex_color_is_srgb = true
+    _rut_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+    _rut_mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+    _rut_mesh = _new_im()
+
+    for key in [Proto.PATH_AI_PROPOSAL, Proto.PATH_EXECUTED, Proto.PATH_FALLBACK,
+            Proto.PATH_ALTERNATIVE * 10 + Proto.VERDICT_ACCEPTED,
+            Proto.PATH_ALTERNATIVE * 10 + Proto.VERDICT_REJECTED,
+            Proto.PATH_RECOVERY, Proto.PATH_KEEPOUT]:
+        _paths[key] = _new_im()
     _track_mesh = MeshInstance3D.new()
     _track_mesh.mesh = ImmediateMesh.new()
     _track_mesh.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
@@ -50,6 +76,7 @@ func _ready() -> void:
 
     var mm := MultiMesh.new()
     mm.transform_format = MultiMesh.TRANSFORM_3D
+    mm.use_colors = true
     var dot := BoxMesh.new()
     dot.size = Vector3(0.05, 0.05, 0.05)
     mm.mesh = dot
@@ -57,7 +84,8 @@ func _ready() -> void:
     mm.visible_instance_count = 0
     var pm := StandardMaterial3D.new()
     pm.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-    pm.albedo_color = COL_POINTS
+    pm.albedo_color = Color.WHITE
+    pm.vertex_color_use_as_albedo = true
     _cloud = MultiMeshInstance3D.new()
     _cloud.multimesh = mm
     _cloud.material_override = pm
@@ -84,9 +112,23 @@ func _ready() -> void:
     add_child(_map)
 
 
+func _new_im() -> MeshInstance3D:
+    var mi := MeshInstance3D.new()
+    mi.mesh = ImmediateMesh.new()
+    mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+    add_child(mi)
+    return mi
+
+
 func clear_all() -> void:
     for kind in _paths:
         (_paths[kind].mesh as ImmediateMesh).clear_surfaces()
+    for c in _rut_chunks:
+        c.queue_free()
+    _rut_chunks.clear()
+    _rut_l.clear()
+    _rut_r.clear()
+    (_rut_mesh.mesh as ImmediateMesh).clear_surfaces()
     _track.clear()
     (_track_mesh.mesh as ImmediateMesh).clear_surfaces()
     _cloud.multimesh.visible_instance_count = 0
@@ -117,7 +159,7 @@ func set_map_tile(t: Dictionary) -> void:
                 top = _surface_top(wx, gz, top)
             var pos := Vector3(wx, top + 0.05, gz)
             mm.set_instance_transform(k, Transform3D(basis, pos))
-            mm.set_instance_color(k, MAP_COLORS[clampi(cls, 0, 3)])
+            mm.set_instance_color(k, MAP_COLORS[clampi(cls, 0, MAP_COLORS.size() - 1)])
             k += 1
     mm.visible_instance_count = k
 
@@ -141,22 +183,58 @@ func set_goal(x: float, y: float) -> void:
 
 
 # points: world (x, y). An accepted AI proposal and the executed path are
-# green, a rejected AI proposal is red, the A* fallback is amber.
+# green, a rejected AI proposal is red, the A* fallback is amber. Routes QNX
+# compared (ALTERNATIVE, several polylines split at NaN points): thin pale
+# yellow if feasible, dim red if they failed a check. RECOVERY (reverse
+# along the tracks) is cyan; KEEPOUT points are centres of 1 m red rings.
+# An empty message clears that path.
 func set_path(kind: int, verdict: int, points: PackedVector2Array) -> void:
-    if not _paths.has(kind):
+    var key := kind * 10 + verdict if kind == Proto.PATH_ALTERNATIVE else kind
+    if not _paths.has(key):
+        return
+    var im: ImmediateMesh = _paths[key].mesh
+    if points.is_empty():
+        im.clear_surfaces()
         return
     var col := COL_EXECUTED
     var width := 0.22
-    if kind == Proto.PATH_AI_PROPOSAL:
-        col = COL_REJECTED if verdict == Proto.VERDICT_REJECTED else COL_ACCEPTED
-        width = 0.16
-    elif kind == Proto.PATH_FALLBACK:
-        col = COL_FALLBACK
-        width = 0.2
-    var pts := PackedVector3Array()
+    var lift := 0.12 + 0.02 * kind
+    var lines: Array[PackedVector3Array] = []
+    if kind == Proto.PATH_KEEPOUT:
+        for c in points:
+            if is_nan(c.x) or is_nan(c.y):
+                continue
+            var ring := PackedVector3Array()
+            for a in 25:
+                var t := TAU * a / 24.0
+                ring.append(Vector3(c.x + cos(t) * KEEPOUT_R, 0.0, -(c.y + sin(t) * KEEPOUT_R)))
+            lines.append(ring)
+        _ribbon(im, lines, 0.09, COL_KEEPOUT, 0.1)
+        return
+    var cur := PackedVector3Array()
     for p in points:
-        pts.append(Vector3(p.x, 0.0, -p.y))
-    _ribbon(_paths[kind].mesh, _densify(pts, 0.4), width, col, 0.12 + 0.02 * kind)
+        if is_nan(p.x) or is_nan(p.y):
+            if cur.size() > 1:
+                lines.append(_densify(cur, 0.4))
+            cur = PackedVector3Array()
+            continue
+        cur.append(Vector3(p.x, 0.0, -p.y))
+    if cur.size() > 1:
+        lines.append(_densify(cur, 0.4))
+    match kind:
+        Proto.PATH_AI_PROPOSAL:
+            col = COL_REJECTED if verdict == Proto.VERDICT_REJECTED else COL_ACCEPTED
+            width = 0.16
+        Proto.PATH_FALLBACK:
+            col = COL_FALLBACK
+            width = 0.2
+        Proto.PATH_ALTERNATIVE:
+            col = COL_ALT_BAD if verdict == Proto.VERDICT_REJECTED else COL_ALT_OK
+            width = 0.07
+        Proto.PATH_RECOVERY:
+            col = COL_RECOVERY
+            width = 0.18
+    _ribbon(im, lines, width, col, lift)
 
 
 func add_track_point(gpos: Vector3) -> void:
@@ -166,14 +244,36 @@ func add_track_point(gpos: Vector3) -> void:
     _track.append(flat)
     if _track.size() > MAX_TRACK:
         _track = _track.slice(_track.size() - MAX_TRACK)
-    _ribbon(_track_mesh.mesh, _track, 0.07, COL_TRACK, 0.06)
+    _ribbon(_track_mesh.mesh, [_track], 0.07, COL_TRACK, 0.06)
 
 
-func set_points(points_g: PackedVector3Array) -> void:
+# Wheel ruts: one dark strip per side, built in chunks so a long drive
+# does not rebuild one huge mesh.
+func add_ruts(left_g: Vector3, right_g: Vector3) -> void:
+    var l := Vector3(left_g.x, 0.0, left_g.z)
+    var r := Vector3(right_g.x, 0.0, right_g.z)
+    var n := _rut_l.size()
+    if n > 0 and _rut_l[n - 1].distance_to(l) < 0.12 and _rut_r[n - 1].distance_to(r) < 0.12:
+        return
+    _rut_l.append(l)
+    _rut_r.append(r)
+    _ribbon(_rut_mesh.mesh, [_rut_l, _rut_r], 0.13, COL_RUT, 0.02, _rut_mat)
+    if _rut_l.size() >= RUT_CHUNK:
+        _rut_chunks.append(_rut_mesh)
+        if _rut_chunks.size() > MAX_RUT_CHUNKS:
+            _rut_chunks.pop_front().queue_free()
+        _rut_mesh = _new_im()
+        _rut_l = PackedVector3Array([l])
+        _rut_r = PackedVector3Array([r])
+
+
+func set_points(points_g: PackedVector3Array, classes: PackedByteArray = PackedByteArray()) -> void:
     var n := mini(points_g.size(), MAX_POINTS)
     var mm := _cloud.multimesh
     for i in n:
         mm.set_instance_transform(i, Transform3D(Basis(), points_g[i]))
+        var c: int = classes[i] if i < classes.size() else 0
+        mm.set_instance_color(i, CLASS_COLORS[clampi(c, 0, CLASS_COLORS.size() - 1)])
     mm.visible_instance_count = n
 
 
@@ -181,9 +281,23 @@ func set_points_visible(on: bool) -> void:
     _cloud.visible = on
 
 
-# Flat ribbon that follows the terrain at `lift` metres above it.
-func _ribbon(im: ImmediateMesh, pts: PackedVector3Array, width: float, col: Color, lift: float) -> void:
+# Flat ribbons that follow the terrain at `lift` metres above it.
+func _ribbon(im: ImmediateMesh, lines: Array, width: float, col: Color, lift: float, mat: Material = null) -> void:
     im.clear_surfaces()
+    var verts := PackedVector3Array()
+    for pts in lines:
+        verts.append_array(_ribbon_verts(pts, width, lift))
+    if verts.is_empty():
+        return
+    im.surface_begin(Mesh.PRIMITIVE_TRIANGLES, mat if mat else _mat)
+    im.surface_set_color(col)
+    im.surface_set_normal(Vector3.UP)
+    for v in verts:
+        im.surface_add_vertex(v)
+    im.surface_end()
+
+
+func _ribbon_verts(pts: PackedVector3Array, width: float, lift: float) -> PackedVector3Array:
     var verts := PackedVector3Array()
     for i in pts.size() - 1:
         var a := pts[i]
@@ -198,13 +312,7 @@ func _ribbon(im: ImmediateMesh, pts: PackedVector3Array, width: float, col: Colo
         var b2 := _lift(b - side, lift)
         for v in [a1, b1, a2, b1, b2, a2]:
             verts.append(v)
-    if verts.is_empty():
-        return
-    im.surface_begin(Mesh.PRIMITIVE_TRIANGLES, _mat)
-    im.surface_set_color(col)
-    for v in verts:
-        im.surface_add_vertex(v)
-    im.surface_end()
+    return verts
 
 
 func _lift(p: Vector3, lift: float) -> Vector3:

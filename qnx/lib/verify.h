@@ -30,6 +30,9 @@ typedef struct {
     float max_start_off_m;  /* first point must be this close to the rover            */
     float max_seg_m;
     float min_seg_m;
+    float belly_h_m;        /* chassis height above the wheel contact plane (0 = no check) */
+    float belly_margin_m;   /* ground may come no closer to the belly than this  */
+    const uint8_t *keepout; /* optional, EM_N*EM_N: nonzero = keep-out cell     */
 } vf_limits_t;
 
 enum vf_reason {
@@ -46,6 +49,10 @@ enum vf_reason {
     VF_SPEED,
     VF_ACCEL,
     VF_LAT_ACCEL,
+    VF_SLIP,          /* terrain type and slope predict too much wheel slip   */
+    VF_KEEPOUT,       /* crosses a keep-out zone (e.g. where the rover slipped) */
+    VF_TERRAIN_SPEED, /* faster than this terrain allows                      */
+    VF_BELLY,         /* ground under the chassis would hit the belly (high-centring) */
     VF_REASON_COUNT
 };
 
@@ -74,6 +81,10 @@ float vf_first_violation(const vf_limits_t *L, const elevmap_t *m, const vf_pt_t
 /* Fill p[i].v: cruise speed, slowed for curvature, ends at v_end, and
  * respects a_max both ways. */
 void vf_speed_profile(const vf_limits_t *L, vf_pt_t *p, int n, float v_cruise, float v_end);
+
+/* Same, also slowed to each terrain cell's speed cap (trav.h) along the way. */
+void vf_speed_profile_map(const vf_limits_t *L, const elevmap_t *m, vf_pt_t *p, int n,
+                          float v_cruise, float v_end);
 
 /* Distance from (x, y) to the nearest obstacle/steep cell, capped at cap. */
 float vf_clearance(const elevmap_t *m, float x, float y, float cap);

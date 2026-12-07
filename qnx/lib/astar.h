@@ -28,6 +28,8 @@ typedef struct {
     float margin_cost;
     float unknown_cost;
     int   stride;         /* keep every stride-th cell of the path    */
+    const float *cost;    /* optional per-cell cost multiplier (>= 1), e.g.
+                             terrain risk from tv_costmap(); NULL = none */
 } as_params_t;
 
 enum as_result {
