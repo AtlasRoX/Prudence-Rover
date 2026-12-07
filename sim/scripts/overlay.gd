@@ -26,8 +26,9 @@ const MAX_POINTS := 4096
 const MAX_TRACK := 3000
 const MAX_MAP_CELLS := 80 * 80
 # unknown (not drawn), free, obstacle, steep, caution (risky soil), uncertain
-const MAP_COLORS := [Color(0, 0, 0, 0), Color(0.3, 0.95, 0.45, 0.33), Color(1.0, 0.15, 0.15, 0.6),
-    Color(1.0, 0.55, 0.1, 0.5), Color(1.0, 0.80, 0.15, 0.5), Color(0.62, 0.56, 0.78, 0.5)]
+# Free cells are faint so the terrain shows through; hazards stand out.
+const MAP_COLORS := [Color(0, 0, 0, 0), Color(0.3, 0.95, 0.45, 0.16), Color(1.0, 0.15, 0.15, 0.62),
+    Color(1.0, 0.55, 0.1, 0.55), Color(1.0, 0.80, 0.15, 0.45), Color(0.62, 0.56, 0.78, 0.45)]
 
 var terrain
 var _map: MultiMeshInstance3D
@@ -99,17 +100,39 @@ func _ready() -> void:
     qm.mesh = PlaneMesh.new()
     qm.instance_count = MAX_MAP_CELLS
     qm.visible_instance_count = 0
-    var mmat := StandardMaterial3D.new()
-    mmat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-    mmat.vertex_color_use_as_albedo = true
-    mmat.vertex_color_is_srgb = true
-    mmat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-    mmat.cull_mode = BaseMaterial3D.CULL_DISABLED
+    var mmat := ShaderMaterial.new()
+    mmat.shader = _map_shader()
     _map = MultiMeshInstance3D.new()
     _map.multimesh = qm
     _map.material_override = mmat
     _map.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
     add_child(_map)
+
+
+# QNX map cell: a soft-edged rounded tile with a brighter rim, so the grid
+# reads as cells on the ground rather than a flat checkerboard. Colour and
+# opacity come from the per-instance colour (sRGB, as in MAP_COLORS).
+func _map_shader() -> Shader:
+    var sh := Shader.new()
+    sh.code = """
+shader_type spatial;
+render_mode unshaded, cull_disabled, depth_draw_never, shadows_disabled;
+void vertex() {
+    COLOR.rgb = mix(pow((COLOR.rgb + vec3(0.055)) * (1.0 / 1.055), vec3(2.4)),
+        COLOR.rgb * (1.0 / 12.92), lessThan(COLOR.rgb, vec3(0.04045)));
+}
+void fragment() {
+    vec2 d = abs(UV - 0.5) * 2.0;
+    vec2 q = max(d - 0.72, 0.0);
+    float r = length(q) / 0.28;        // rounded-square distance, 1 at the edge
+    float edge = max(max(d.x, d.y), r);
+    float fill = 1.0 - smoothstep(0.88, 1.0, edge);
+    float rim = smoothstep(0.74, 0.90, edge) * fill;
+    ALBEDO = mix(COLOR.rgb, min(COLOR.rgb * 1.2 + 0.03, vec3(1.0)), rim);
+    ALPHA = COLOR.a * fill * (0.8 + 0.25 * rim);
+}
+"""
+    return sh
 
 
 func _new_im() -> MeshInstance3D:
@@ -234,7 +257,20 @@ func set_path(kind: int, verdict: int, points: PackedVector2Array) -> void:
         Proto.PATH_RECOVERY:
             col = COL_RECOVERY
             width = 0.18
+    # Rejected paths are dashed as well as red: the verdict does not rest on
+    # telling red from green.
+    if verdict == Proto.VERDICT_REJECTED and (kind == Proto.PATH_AI_PROPOSAL or kind == Proto.PATH_ALTERNATIVE):
+        lines = _dashes(lines)
     _ribbon(im, lines, width, col, lift)
+
+
+# Every other 0.4 m piece of each (densified) line.
+func _dashes(lines: Array[PackedVector3Array]) -> Array[PackedVector3Array]:
+    var out: Array[PackedVector3Array] = []
+    for pts in lines:
+        for i in range(0, pts.size() - 1, 2):
+            out.append(PackedVector3Array([pts[i], pts[i + 1]]))
+    return out
 
 
 func add_track_point(gpos: Vector3) -> void:

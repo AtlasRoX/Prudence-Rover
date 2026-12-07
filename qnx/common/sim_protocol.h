@@ -9,7 +9,7 @@
  * World frame: x = east, y = north, z = up, metres. Yaw is counter-clockwise
  * from +x, radians. Body frame: x = forward, y = left, z = up.
  *
- * Keep this file, sim/scripts/protocol.gd and scripts/fake_qnx.py in sync.
+ * Keep this file and sim/scripts/protocol.gd in sync.
  */
 #ifndef PRUDENCE_SIM_PROTOCOL_H
 #define PRUDENCE_SIM_PROTOCOL_H

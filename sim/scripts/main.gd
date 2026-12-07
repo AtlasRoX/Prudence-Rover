@@ -19,6 +19,8 @@
 #   --sol-hour=11.0 --battery=0.85 --dust=0.9  power start: local solar time,
 #                                           battery charge (fraction of capacity),
 #                                           panel output vs clean (scenario defaults)
+#   --hud=full                              HUD detail: full (default), compact, clean (video)
+#   --rover-model=primitive                 draw the built-in rover, not the NASA model
 #   --timelapse=1                           sol clock and energy run N times faster
 #                                           while parked (> 2 s); driving is real time
 #   --export-worlds=<dir> --export-from=<seed> --export-count=<n>
@@ -66,6 +68,7 @@ var arg_sol_hour := NAN
 var arg_battery := NAN
 var arg_dust := NAN
 var arg_timelapse := 0
+var arg_hud := ""              # clean, compact or full (default)
 
 # Demo timeline: [seconds, action, argument]. Actions: caption, mode (AI
 # attack mode), kill (the AI process), freeze (sensor, seconds), graph.
@@ -154,6 +157,7 @@ func _ready() -> void:
         _export_worlds()
         get_tree().quit()
         return
+    _fit_window()
     _build_environment()
 
     terrain = TerrainScript.new()
@@ -172,6 +176,8 @@ func _ready() -> void:
     add_child(sensor)
     hud = HudScript.new()
     add_child(hud)
+    if arg_hud != "":
+        hud.set_mode_name(arg_hud)
     link = LinkScript.new()
     link.host = host
     link.port = port
@@ -221,6 +227,25 @@ func _parse_args() -> void:
             "battery": arg_battery = float(kv[1])
             "dust": arg_dust = float(kv[1])
             "timelapse": arg_timelapse = int(kv[1])
+            "hud": arg_hud = kv[1]
+
+
+# The window is 1600 x 900; on a smaller screen it would open partly off
+# screen and cut the HUD. Shrink it to the usable screen area (16:9 kept).
+# Screenshot runs keep the full size, so saved images match.
+func _fit_window() -> void:
+    if DisplayServer.get_name() == "headless" or screenshot != "":
+        return
+    var scr := DisplayServer.window_get_current_screen()
+    var r := DisplayServer.screen_get_usable_rect(scr)
+    var w := DisplayServer.window_get_size()
+    var room := Vector2i(r.size.x - 16, r.size.y - 48)   # borders and title bar
+    if w.x <= room.x and w.y <= room.y:
+        return
+    var k := minf(float(room.x) / w.x, float(room.y) / w.y)
+    var nw := Vector2i(int(w.x * k), int(w.y * k))
+    DisplayServer.window_set_size(nw)
+    DisplayServer.window_set_position(r.position + (r.size - nw) / 2)
 
 
 func _build_environment() -> void:
@@ -240,13 +265,35 @@ func _build_environment() -> void:
     env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
     env.ambient_light_color = Color(0.66, 0.56, 0.48)
     env.ambient_light_energy = 0.45
-    env.tonemap_mode = Environment.TONE_MAPPER_FILMIC
-    # Suspended dust: distance haze that swallows the far crater rim.
+    # Post-processing. The sim uses the Compatibility renderer (it shares the
+    # machine with the QNX VM), so there is no SSAO or volumetric fog: the
+    # look comes from tonemapping, glow, grading, layered fog and a vignette
+    # (hud.gd).
+    # AgX keeps the bright sky and sunlit sand from clipping to flat white.
+    env.tonemap_mode = Environment.TONE_MAPPER_AGX
+    env.tonemap_exposure = 1.0
+    # Soft bloom on the sunlit sky and the overlay lines.
+    env.glow_enabled = true
+    env.glow_intensity = 0.35
+    env.glow_strength = 0.9
+    env.glow_bloom = 0.04
+    env.glow_hdr_threshold = 0.9
+    env.glow_blend_mode = Environment.GLOW_BLEND_MODE_SOFTLIGHT
+    # Grade: a little contrast, slightly muted saturation (dusty light).
+    env.adjustment_enabled = true
+    env.adjustment_brightness = 1.0
+    env.adjustment_contrast = 1.12
+    env.adjustment_saturation = 0.98
+    # Suspended dust: distance haze that swallows the far crater rim, warmer
+    # toward the sun, plus a thin ground layer that settles in low terrain.
     env.fog_enabled = true
     env.fog_light_color = Color(0.80, 0.66, 0.52)
     env.fog_light_energy = 1.0
+    env.fog_sun_scatter = 0.25
     env.fog_density = 0.0042
     env.fog_sky_affect = 0.35
+    env.fog_height = -0.5
+    env.fog_height_density = 0.04
     var we := WorldEnvironment.new()
     we.environment = env
     add_child(we)
@@ -476,6 +523,8 @@ func _unhandled_input(event: InputEvent) -> void:
                 hud.log_event(0, "run restarted")
             KEY_C:
                 cam.top_down = not cam.top_down
+            KEY_V:
+                hud.log_event(0, "camera: %s" % cam.cycle_view())
             KEY_P:
                 points_visible = not points_visible
                 overlay.set_points_visible(points_visible)
@@ -484,6 +533,8 @@ func _unhandled_input(event: InputEvent) -> void:
                 overlay.set_map_visible(map_visible)
             KEY_H:
                 hud.toggle_help()
+            KEY_TAB:
+                hud.log_event(0, "HUD: %s" % hud.cycle_mode())
             KEY_M:
                 manual = not manual
                 hud.log_event(1, "manual drive %s" % ("ON (bypasses QNX)" if manual else "OFF"))
@@ -873,7 +924,7 @@ func _dashboard() -> String:
         "  last reject  %s" % _s("last_reject"),
         "",
         "TIMING",
-        "  control jitter %s us" % _s("ctl_jitter_us"),
+        "  control jitter %s µs" % _s("ctl_jitter_us"),
         "  A* %s ms   verify %s ms   perception %s ms" % [_s("astar_ms"), _s("verify_ms"), _s("perc_ms")],
         "",
     ]
@@ -884,6 +935,52 @@ func _dashboard() -> String:
         "MAP  %s known, %s integrated" % [_s("map_known"), _s("perception")],
     ])
     return "\n".join(lines)
+
+
+# Right panel, COMPACT HUD: the values that tell the story, from QNX.
+func _dashboard_compact() -> String:
+    if _status.is_empty():
+        return "QNX  (no status yet)"
+    var lines: Array[String] = [
+        "QNX 8.0   every decision below is made on QNX",
+        "",
+        "SAFETY",
+        "  supervisor   %s   motor %s" % [_s("supervisor"), _s("motor")],
+        "  e-stops      %s" % _s("estops"),
+        "NAVIGATION",
+        "  state        %s" % _s("nav"),
+        "  following    %s" % _s("source"),
+        "  routes       %s" % _s("routes"),
+        "AI PLANNER  untrusted, uid 1000",
+        "  mode         %s%s" % [_ai_mode, "" if _ai_mode == "normal" else "  (ATTACK)"],
+        "  accepted     %s   rejected %s" % [_ai_rate(), _s("ai_rejected")],
+        "  last reject  %s" % _s("last_reject"),
+        "REAL TIME",
+        "  jitter       %s µs" % _s("ctl_jitter_us"),
+    ]
+    if _status.has("soc"):
+        lines.append("  energy plan  %s, route %s Wh" % [_s("power_mode"), _s("route_wh")])
+    return "\n".join(lines)
+
+
+func _ai_rate() -> String:
+    var ok := int(_status.get("ai_ok", "0"))
+    var rej := int(_status.get("ai_rejected", "0"))
+    return "%.0f%%" % (100.0 * ok / (ok + rej)) if ok + rej > 0 else "-"
+
+
+# Bottom strip, CLEAN HUD (video): one line, the essentials.
+func _update_strip(link_txt: String, dist: float) -> void:
+    var items: Array[String] = ["link %s" % link_txt]
+    if not _status.is_empty():
+        items.append_array([
+            "nav %s" % _s("nav"),
+            "following %s" % _s("source"),
+            "AI %s, %s accepted" % [_ai_mode, _ai_rate()],
+            "jitter %s µs" % _s("ctl_jitter_us"),
+        ])
+    items.append_array(["goal %.1f m" % dist, "battery %.0f%%" % (100.0 * power.soc())])
+    hud.set_strip(items)
 
 
 # QNX energy planning keys, shown once QNX reports any of them.
@@ -912,20 +1009,41 @@ func _update_hud() -> void:
     elif link.connected:
         link_txt = "UP"
     var mode := "MANUAL (dev)" if manual else "QNX"
+    var dist := Vector2(rover.x, rover.y).distance_to(goal)
+    if hud.mode == HudScript.Mode.CLEAN:
+        _update_strip(link_txt, dist)
+    elif hud.mode == HudScript.Mode.COMPACT:
+        hud.set_left("\n".join([
+            "SIMULATOR  the true rover state (ground truth)",
+            "link     %s  %s:%d   control %s" % [link_txt, host, port, mode],
+            "drive    %.2f m/s   goal %.1f m   tilt %.0f / %.0f deg" % [
+                rover.v, dist, rad_to_deg(rover.roll), rad_to_deg(rover.pitch)],
+            "battery  %.0f%%   solar %.0f W   load %.0f W" % [100.0 * power.soc(), power.solar_w, power.load_w],
+            "world    seed %d (%s)   collisions %d" % [world_seed, terrain.scenario, _collisions],
+        ]))
+        hud.set_right(_dashboard_compact())
+    else:
+        _update_full_panels(link_txt, mode, dist)
+    _update_banner()
+
+
+func _update_full_panels(link_txt: String, mode: String, dist: float) -> void:
     hud.set_left("\n".join([
-        "PRUDENCE  zero-trust rover on QNX 8.0",
+        "SIMULATOR  the true rover state (ground truth)",
         "link     %s  %s:%d   rx %d  tx %d" % [link_txt, host, port, link.rx_msgs, link.tx_msgs],
         "control  %s" % mode,
         "pose     x %6.2f  y %6.2f  yaw %5.1f deg" % [rover.x, rover.y, rad_to_deg(rover.yaw)],
         "speed    v %5.2f m/s (wheels %5.2f)   w %5.2f rad/s" % [rover.v, rover.v_wheel, rover.omega],
         "tilt     roll %4.1f  pitch %4.1f deg" % [rad_to_deg(rover.roll), rad_to_deg(rover.pitch)],
-        "goal     (%.1f, %.1f)  dist %.1f m" % [goal.x, goal.y, Vector2(rover.x, rover.y).distance_to(goal)],
+        "goal     (%.1f, %.1f)  dist %.1f m" % [goal.x, goal.y, dist],
         "world    seed %d (%s)   collisions %d   scans %d" % [world_seed, terrain.scenario, _collisions, _scan_count],
         "",
     ] + _energy_lines()))
 
     hud.set_right(_dashboard())
 
+
+func _update_banner() -> void:
     var nav: String = _status.get("nav", "")
     if power.brownout:
         hud.set_banner("BROWNOUT: BATTERY EMPTY", Color(1, 0.3, 0.3))

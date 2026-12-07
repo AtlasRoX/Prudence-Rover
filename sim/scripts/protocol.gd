@@ -1,5 +1,5 @@
 # PRUDENCE simulator link protocol, version 1.
-# Mirrors qnx/common/sim_protocol.h. Keep both (and scripts/fake_qnx.py) in sync.
+# Mirrors qnx/common/sim_protocol.h. Keep both in sync.
 #
 # World frame: x = east, y = north, z = up. Godot is y-up with -z = north, so
 #   world (x, y, z)  <->  godot (x, z, -y)
