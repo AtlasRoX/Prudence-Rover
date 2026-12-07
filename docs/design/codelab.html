@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<!-- Source of docs/codelab/codelab.png. Render at 1600 x 700, device scale 2:
+     chrome --headless --screenshot=codelab.png --window-size=1600,700 --force-device-scale-factor=2 codelab.html -->
+<style>
+  html,body{margin:0;width:1600px;height:700px;background:#f4f3ee;overflow:hidden;
+    font-family:"Google Sans","Google Sans Text",sans-serif;color:#1f1f1f}
+  .a{position:absolute;box-sizing:border-box}
+  .title{left:56px;top:30px;font-size:42px;font-weight:700;letter-spacing:-.5px}
+  .sub{left:58px;top:88px;font-size:19px;color:#5b5b5b}
+  .sec{font-size:15px;font-weight:600;letter-spacing:1.6px;text-transform:uppercase;color:#1e6b5c;text-align:center}
+  .sec.red{color:#b3261e}
+  .b{border-radius:8px;border:1.5px solid;display:flex;flex-direction:column;justify-content:center;
+     align-items:center;text-align:center;font-size:17px;line-height:1.3;padding:0 10px}
+  .dash{border:1.5px dashed #8d8d8d;background:#f4f3ee;font-weight:600}
+  .green{background:#d9f1df;border-color:#6aae7c}
+  .blue{background:#d6ebf7;border-color:#6aa9d2}
+  .lav{background:#e2e5fb;border-color:#8d95e2}
+  .peach{background:#fde5cd;border-color:#e3a062}
+  .pink{background:#fbe1e4;border-color:#dc8592}
+  .cont{background:#e9e4d9;border:1.5px solid #cfc6b4;border-radius:12px}
+  .w{background:#fff;border:1.5px solid #2f6f62;border-radius:8px;padding:12px 16px;font-size:16px;line-height:1.35}
+  .w b{font-weight:600;display:block;font-size:20px;font-family:"Google Sans Code","Google Sans",monospace}
+  .w span{color:#3c3c3c}
+  .k{background:#16191d;border-radius:8px;padding:14px 18px;color:#fff;font-size:16px;line-height:1.35}
+  .k b{font-weight:600;display:block;font-size:20px;font-family:"Google Sans Code","Google Sans",monospace}
+  .k span{color:#c9cdd2}
+  .note{background:#fff;border:1.5px dashed #c5221f;border-radius:8px;padding:12px 16px;font-size:16px;line-height:1.4;color:#3c3c3c}
+  .note b{color:#b3261e;font-weight:600;display:block;font-size:20px;font-family:"Google Sans Code","Google Sans",monospace}
+  .lab{position:absolute;font-size:16px;font-weight:600;color:#1e6b5c;white-space:nowrap}
+  .lab.red{color:#b3261e}
+  i.step{font-style:normal;display:inline-block;width:26px;height:26px;border-radius:13px;background:#1e6b5c;color:#fff;
+        font-size:15px;font-weight:600;text-align:center;line-height:26px;margin-right:8px}
+</style></head><body>
+<div class="a title">Codelab: an untrusted AI behind a QNX safety gate</div>
+<div class="a sub">Three small programs on QNX 8.0. The numbers are the codelab steps.</div>
+
+<!-- driver -->
+<div class="a sec" style="left:56px;top:160px;width:380px">Trusted controller · root</div>
+<div class="a w" style="left:56px;top:192px;width:380px"><b><i class="step">3</i>driver</b><span>SCHED_FIFO, priority 50</span></div>
+<div class="a b blue" style="left:56px;top:300px;width:380px;height:46px">timer pulse every 10 ms · TIMER_PRECISE</div>
+<div class="a b dash" style="left:56px;top:370px;width:380px;height:46px">private channel: nobody else can send</div>
+
+<!-- gate -->
+<div class="a sec" style="left:600px;top:160px;width:400px">The only way to the motor</div>
+<div class="a k" style="left:600px;top:192px;width:400px"><b><i class="step" style="background:#fff;color:#16191d">2</i>motor_gate</b><span>resource manager for /dev/codelab/motor</span></div>
+<div class="a cont" style="left:600px;top:300px;width:400px;height:262px"></div>
+<div class="a b green" style="left:618px;top:316px;width:364px;height:50px">open(): ConnectClientInfo() · root only</div>
+<div class="a b lav" style="left:618px;top:378px;width:364px;height:50px">write(): magic · new sequence · finite speed</div>
+<div class="a b peach" style="left:618px;top:440px;width:364px;height:50px"><span><i class="step">4</i>dead-man: no command for 50 ms</span></div>
+<div class="a b pink" style="left:618px;top:502px;width:364px;height:46px;font-weight:600">→ E-STOP</div>
+
+<!-- rogue -->
+<div class="a sec red" style="left:1164px;top:160px;width:380px">Untrusted · like a compromised AI</div>
+<div class="a note" style="left:1164px;top:192px;width:380px"><b><i class="step" style="background:#b3261e">5</i>rogue</b>starts as root, drops to uid 1000,<br>then denies and locks every ability</div>
+<div class="a b dash" style="left:1164px;top:330px;width:380px;height:46px;font-weight:500">setuid(0) → Operation not permitted</div>
+<div class="a b dash" style="left:1164px;top:390px;width:380px;height:46px;font-weight:500">fork() → Operation not permitted</div>
+
+<!-- bottom: kernel -->
+<div class="a" style="left:56px;top:600px;width:1488px;height:80px;border-top:1.5px solid #cfc6b4;padding-top:22px;font-size:17px;color:#3c3c3c">
+  <span class="sec" style="display:inline-block;margin-right:18px">What the kernel guarantees</span>
+  who the caller is (the client cannot fake it) · priority order between the threads · abilities that stay locked
+</div>
+
+<svg class="a" style="left:0;top:0" width="1600" height="760">
+  <defs>
+    <marker id="d" markerWidth="9" markerHeight="9" refX="7.5" refY="4.5" orient="auto"><path d="M0,0 L9,4.5 L0,9 z" fill="#2b2b2b"/></marker>
+    <marker id="t" markerWidth="9" markerHeight="9" refX="7.5" refY="4.5" orient="auto"><path d="M0,0 L9,4.5 L0,9 z" fill="#1e6b5c"/></marker>
+    <marker id="r" markerWidth="9" markerHeight="9" refX="7.5" refY="4.5" orient="auto"><path d="M0,0 L9,4.5 L0,9 z" fill="#b3261e"/></marker>
+  </defs>
+  <path d="M246,370 L246,352" stroke="#2b2b2b" stroke-width="1.6" fill="none" marker-end="url(#d)"/>
+  <path d="M246,300 L246,276" stroke="#2b2b2b" stroke-width="1.6" fill="none" marker-end="url(#d)"/>
+  <path d="M800,300 L800,280" stroke="#2b2b2b" stroke-width="1.6" fill="none" marker-end="url(#d)"/>
+  <path d="M800,490 L800,498" stroke="#2b2b2b" stroke-width="1.6" fill="none" marker-end="url(#d)"/>
+  <!-- driver -> gate -->
+  <path d="M436,232 L593,232" stroke="#1e6b5c" stroke-width="2.2" fill="none" marker-end="url(#t)"/>
+  <!-- rogue -> gate refused -->
+  <path d="M1164,232 L1007,232" stroke="#b3261e" stroke-width="2.2" stroke-dasharray="7 5" fill="none" marker-end="url(#r)"/>
+  <g stroke="#b3261e" stroke-width="2.6"><path d="M1073,222 L1091,240"/><path d="M1091,222 L1073,240"/></g>
+</svg>
+<div class="lab" style="left:446px;top:204px">write() every 10 ms</div>
+<div class="lab red" style="left:1020px;top:252px">open() → EPERM</div>
+</body></html>
