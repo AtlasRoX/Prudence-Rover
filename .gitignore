@@ -35,3 +35,8 @@ Thumbs.db
 
 # Local build output
 qnx/**/out/
+
+# Codelab binaries
+docs/codelab/src/motor_gate
+docs/codelab/src/driver
+docs/codelab/src/rogue
