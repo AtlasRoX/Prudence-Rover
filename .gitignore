@@ -43,3 +43,8 @@ docs/codelab/src/rogue
 
 # Video and Devpost media (screenshots show the NASA model)
 media/
+
+# Private submission notes: kept locally, not published
+PLAN.md
+docs/devpost.md
+docs/video/
