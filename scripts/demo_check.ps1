@@ -62,7 +62,9 @@ if ($sim -match "quit: .*collisions=(\d+)") { $collisions = [int]$Matches[1] }
 
 $checks = [ordered]@{
     "1 AI path verified and executed"          = (After "SCENE 1") -match "following AI \(verified\)"
-    "2 rock attack rejected"                   = (After "SCENE 2") -match "AI path REJECTED: CLEARANCE"
+    # The verifier reports the first failure along the path: clearance at
+    # the rock, or slip/tilt on the way to it.
+    "2 rock attack rejected"                   = (After "SCENE 2") -match "AI path REJECTED: (CLEARANCE|SLIP|TILT|UNKNOWN TERRAIN)"
     "2 trusted A* fallback takes over"         = (After "SCENE 2") -match "following A\* fallback"
     "3 motor device refuses the AI (EPERM)"    = (After "SCENE 3") -match "DENIED open of /dev/rover/motor by pid \d+ uid 1000 \(EPERM\)"
     "3 fork() refused (abilities locked)"      = $ai -match "fork\(\) -> Operation not permitted"

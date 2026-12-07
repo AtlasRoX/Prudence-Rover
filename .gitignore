@@ -40,3 +40,6 @@ qnx/**/out/
 docs/codelab/src/motor_gate
 docs/codelab/src/driver
 docs/codelab/src/rogue
+
+# Video and Devpost media (screenshots show the NASA model)
+media/

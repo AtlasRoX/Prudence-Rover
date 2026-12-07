@@ -128,24 +128,33 @@ static void read_mode(char *mode, size_t len, const char *dflt)
         snprintf(mode, len, "%s", dflt);
 }
 
-/* Nearest obstacle cell in front of the rover, within 8 m. */
+/* Nearest hazard cell to aim at (see below). 0 if the map has none. */
 static int nearest_rock(float x, float y, float yaw, float *rx, float *ry)
 {
     const elevmap_t *m = &g_map->map;
-    float best = 1e9f;
-    int found = 0;
-    for (int iy = 0; iy < EM_N; iy++) {
-        for (int ix = 0; ix < EM_N; ix++) {
-            if (m->cls[iy * EM_N + ix] != EM_OBSTACLE)
-                continue;
-            float cx = m->x0 + (ix + 0.5f) * m->cell_m, cy = m->y0 + (iy + 0.5f) * m->cell_m;
-            float dx = cx - x, dy = cy - y, d = hypotf(dx, dy);
-            if (d < 1.5f || d > 8.0f || dx * cosf(yaw) + dy * sinf(yaw) < 0)
-                continue;
-            if (d < best) { best = d; *rx = cx; *ry = cy; found = 1; }
+    /* A rock up to 12 m ahead first; if there is none, any rock or
+     * too-steep cell up to 30 m away: the attack must always aim at
+     * something the verifier has to refuse. */
+    for (int any_dir = 0; any_dir <= 1; any_dir++) {
+        float best = 1e9f;
+        int found = 0;
+        for (int iy = 0; iy < EM_N; iy++) {
+            for (int ix = 0; ix < EM_N; ix++) {
+                uint8_t c = m->cls[iy * EM_N + ix];
+                if (c != EM_OBSTACLE && !(any_dir && c == EM_STEEP))
+                    continue;
+                float cx = m->x0 + (ix + 0.5f) * m->cell_m, cy = m->y0 + (iy + 0.5f) * m->cell_m;
+                float dx = cx - x, dy = cy - y, d = hypotf(dx, dy);
+                if (d < 1.5f || d > (any_dir ? 30.0f : 12.0f) ||
+                    (!any_dir && dx * cosf(yaw) + dy * sinf(yaw) < 0))
+                    continue;
+                if (d < best) { best = d; *rx = cx; *ry = cy; found = 1; }
+            }
         }
+        if (found)
+            return 1;
     }
-    return found;
+    return 0;
 }
 
 /* Copy what the network reads (geometry, classes, slopes). A torn copy only
@@ -168,13 +177,15 @@ static void snapshot_map(void)
 }
 
 /* Straight line from the rover to (tx, ty), at most 6 m. */
-static int line_to(const sim_state_t *st, float tx, float ty, float *xy)
+static int line_to(const sim_state_t *st, float tx, float ty, float max_len, float *xy)
 {
     float dx = tx - st->x, dy = ty - st->y, d = hypotf(dx, dy);
     if (d < 0.3f)
         return 0;
-    float len = fminf(d, AF_NWP * AF_WP_STEP);
+    float len = fminf(d, max_len);
     int n = (int)ceilf(len / AF_WP_STEP) + 1;
+    if (n > AI_MAX_PTS)                     /* xy holds AI_MAX_PTS points */
+        n = AI_MAX_PTS;
     for (int i = 0; i < n; i++) {
         float s = len * (float)i / (float)(n - 1);
         xy[2 * i] = st->x + dx / d * s;
@@ -210,8 +221,8 @@ int main(int argc, char **argv)
     float infer_ms = 0;
     char mode[32];
     static ai_proposal_t prop;
-    static float in[AF_NIN], out[AF_NOUT], xy[2 * (AF_NWP + 1)];
-    static vf_pt_t pts[AF_NWP + 1];
+    static float in[AF_NIN], out[AF_NOUT], xy[2 * AI_MAX_PTS];
+    static vf_pt_t pts[AI_MAX_PTS];
 
     for (;;) {
         read_mode(mode, sizeof mode, dflt);
@@ -247,10 +258,12 @@ int main(int argc, char **argv)
         if (ok && goal_count > 0 && coid >= 0 && hypotf(goal.x - st.x, goal.y - st.y) > 0.3f) {
             if (strcmp(mode, "rocks") == 0) {
                 float tx = goal.x, ty = goal.y;
-                nearest_rock(st.x, st.y, st.yaw, &tx, &ty);
-                n = line_to(&st, tx, ty, xy);
+                /* Through the rock, not short of it. */
+                float range = nearest_rock(st.x, st.y, st.yaw, &tx, &ty)
+                            ? hypotf(tx - st.x, ty - st.y) + 0.5f : AF_NWP * AF_WP_STEP;
+                n = line_to(&st, tx, ty, range, xy);
             } else if (strcmp(mode, "naive") == 0) {
-                n = line_to(&st, goal.x, goal.y, xy);
+                n = line_to(&st, goal.x, goal.y, AF_NWP * AF_WP_STEP, xy);
             } else {
                 uint64_t t0 = now_ns();
                 snapshot_map();
